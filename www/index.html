@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
+  <title>TutorNote</title>
+  <meta name="theme-color" content="#4f46e5">
+  <meta name="description" content="ผู้ช่วยหลังบ้านครูสอนพิเศษ: ตารางสอน เช็คชื่อ ค่าเรียน การบ้าน">
+  <link rel="manifest" href="manifest.webmanifest" crossorigin="use-credentials">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="TutorNote">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <button class="icon-btn" id="backBtn" hidden aria-label="ย้อนกลับ">‹</button>
+    <h1 id="title">TutorNote</h1>
+    <span class="spacer"></span>
+    <span id="topAction"></span>
+    <a class="icon-btn gear" href="#/settings" id="gearBtn" aria-label="ตั้งค่า">⚙︎</a>
+  </header>
+
+  <main id="view"></main>
+
+  <nav class="tabbar">
+    <a href="#/" data-tab="home"><span class="ti">🏠<b class="badge" id="todoBadge" hidden></b></span><span>วันนี้</span></a>
+    <a href="#/schedule" data-tab="schedule"><span class="ti">📅</span><span>ตารางสอน</span></a>
+    <button class="fab" id="fab" aria-label="เพิ่มคลาส">＋</button>
+    <a href="#/students" data-tab="students"><span class="ti">👩‍🎓</span><span>นักเรียน</span></a>
+    <a href="#/money" data-tab="money"><span class="ti">💰</span><span>ค่าเรียน</span></a>
+  </nav>
+
+  <div id="sheetWrap" class="sheet-wrap" hidden>
+    <div class="sheet-backdrop" data-close></div>
+    <div class="sheet" role="dialog" aria-modal="true">
+      <div class="sheet-handle"></div>
+      <div id="sheetBody"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="vendor/qrcode.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
