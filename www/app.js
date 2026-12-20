@@ -73,6 +73,7 @@ async function load() {
   try { if (navigator.storage && navigator.storage.persist) await navigator.storage.persist(); } catch (e) { /* ignore */ }
   const saved = await DB.get('kv', 'state');
   if (saved) { S = Object.assign(freshState(), saved); S.settings = { ...DEFAULT_SETTINGS, ...(saved.settings || {}) }; }
+  migrateNames();
 }
 async function save() {
   await DB.put('kv', 'state', S);
@@ -81,10 +82,15 @@ async function save() {
 }
 
 // ---------- domain ----------
-const activeStudents = () => S.students.filter((s) => !s.archived).sort((a, b) => a.name.localeCompare(b.name, 'th'));
+const dispName = (s) => s.nickname || s.name || '?';
+const activeStudents = () => S.students.filter((s) => !s.archived).sort((a, b) => dispName(a).localeCompare(dispName(b), 'th'));
+// Older versions saved a lone nickname into the full-name field; move single-word names back to nickname.
+function migrateNames() {
+  for (const s of S.students) if (!s.nickname && s.name && !/\s/.test(s.name.trim())) { s.nickname = s.name.trim(); s.name = ''; }
+}
 const stuById = (id) => S.students.find((s) => s.id === id);
-const stuName = (id) => { const s = stuById(id); return s ? (s.nickname ? `${s.nickname}` : s.name) : '—'; };
-const stuFull = (s) => (s.nickname ? `${s.nickname} (${s.name})` : s.name);
+const stuName = (id) => { const s = stuById(id); return s ? dispName(s) : '—'; };
+const stuFull = (s) => (s.nickname && s.name ? `${s.nickname} (${s.name})` : dispName(s));
 const stuColor = (id) => stuById(id)?.color || COLORS[0];
 const initial = (s) => (s.nickname || s.name || '?').trim().charAt(0).toUpperCase();
 const lessonStart = (l) => { const d = parseISO(l.date); d.setMinutes(toMin(l.start)); return d; };
@@ -773,7 +779,7 @@ function studentSheet(s = null) {
       let link = $('#sk', root).value.trim();
       if (link && !isLink(link) && /\./.test(link)) link = 'https://' + link;
       Object.assign(s, {
-        nickname: name ? nickname : '', name: name || nickname, subject: $('#ss', root).value.trim(), level: $('#sl', root).value.trim(),
+        nickname: nickname || name, name: nickname ? name : '', subject: $('#ss', root).value.trim(), level: $('#sl', root).value.trim(),
         parent: $('#sp', root).value.trim(), phone: $('#sph', root).value.trim(), mode: segVal(root, 'smode'),
         rateOnsite: num($('#ro', root).value), rateOnline: num($('#rl', root).value) || num($('#ro', root).value),
         address: $('#sa', root).value.trim(), link, billing: segVal(root, 'sbill'), color, archived: !!$('#arch', root)?.checked,
@@ -1074,7 +1080,7 @@ function addChooserSheet() {
 }
 const parseNames = (txt) => [...new Set(String(txt || '').split(/[\n,]+/).map((x) => x.trim()).filter(Boolean))];
 function makeStudent(name, o = {}) {
-  return { id: uid(), name, nickname: '', subject: o.subject || '', level: o.level || '', parent: '', phone: '', line: '', mode: o.mode || 'onsite',
+  return { id: uid(), name: '', nickname: name, subject: o.subject || '', level: o.level || '', parent: '', phone: '', line: '', mode: o.mode || 'onsite',
     rateOnsite: num(o.rate), rateOnline: num(o.rate), address: o.address || '', link: o.link || '', billing: o.billing || 'session',
     color: o.color || COLORS[S.students.length % COLORS.length], notes: '' };
 }
@@ -1082,7 +1088,7 @@ function bulkStudentSheet(presetGroup = null) {
   const groups = activeGroups();
   openSheet(`
     <h2>เพิ่มนักเรียนหลายคน</h2>
-    <label class="f" style="margin-top:0">ชื่อนักเรียน (บรรทัดละ 1 คน หรือคั่นด้วย ,)</label>
+    <label class="f" style="margin-top:0">ชื่อเล่นนักเรียน (บรรทัดละ 1 คน หรือคั่นด้วย ,)</label>
     <textarea class="input" id="bn" rows="7" placeholder="น้องเอ\nน้องบี\nน้องซี"></textarea>
     <p class="small muted" id="bc" style="margin:4px 0 0">0 คน</p>
     <div class="two"><div><label class="f">วิชา</label><input class="input" id="bs" placeholder="คณิต"></div>
@@ -1132,7 +1138,7 @@ function groupSheet(g = null) {
     <label class="f">สมาชิก <span id="gc">(${g.members.length} คน)</span></label>
     ${studs.length ? `<div class="chips" id="gm">${studs.map((x) => `<button type="button" class="chip ${g.members.includes(x.id) ? 'on' : ''}" data-v="${x.id}">${esc(stuName(x.id))}</button>`).join('')}</div>
       <div style="margin-top:6px"><button type="button" class="link-btn small" id="gAll" style="padding:4px 0">เลือกทั้งหมด</button></div>` : ''}
-    <label class="f">เพิ่มนักเรียนใหม่เข้ากลุ่ม (บรรทัดละ 1 ชื่อ)</label>
+    <label class="f">เพิ่มนักเรียนใหม่เข้ากลุ่ม (ชื่อเล่น บรรทัดละ 1 คน)</label>
     <textarea class="input" id="gnew" rows="4" placeholder="น้องเอ\nน้องบี\nน้องซี"></textarea>
     <label class="f">รูปแบบ</label>
     <div class="seg" id="gmode"><button type="button" class="plain ${g.mode !== 'online' ? 'on' : ''}" data-v="onsite">📍 ออนไซต์</button><button type="button" class="plain ${g.mode === 'online' ? 'on' : ''}" data-v="online">💻 ออนไลน์</button></div>
@@ -1576,7 +1582,7 @@ async function importBackup(file) {
     if (!confirm(`นำเข้าข้อมูลจากไฟล์วันที่ ${obj.exported?.slice(0, 10) || '?'}? ข้อมูลปัจจุบันในเครื่องนี้จะถูกแทนที่`)) return;
     await DB.clear('files');
     for (const [k, v] of Object.entries(obj.files || {})) await DB.put('files', k, v);
-    S = Object.assign(freshState(), obj.state); S.settings = { ...DEFAULT_SETTINGS, ...(obj.state.settings || {}) };
+    S = Object.assign(freshState(), obj.state); S.settings = { ...DEFAULT_SETTINGS, ...(obj.state.settings || {}) }; migrateNames();
     await save(); toast('นำเข้าข้อมูลแล้ว'); location.hash = '#/'; render();
   } catch (e) { console.error(e); toast('ไฟล์ไม่ถูกต้อง'); }
 }
