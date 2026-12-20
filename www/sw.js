@@ -1,5 +1,5 @@
 // Offline cache. Bump VERSION whenever files in www/ change.
-const VERSION = 'tutornote-v1.1.1';
+const VERSION = 'tutornote-v1.2.0';
 const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest',
   'vendor/qrcode.js', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
 self.addEventListener('install', (e) => {

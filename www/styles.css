@@ -235,3 +235,13 @@ label.f { display: block; font-size: 13px; color: var(--muted); margin: 12px 0 5
 
 .tag.grp { background: rgba(124, 58, 237, .13); color: #7c3aed; }
 @media (prefers-color-scheme: dark) { .tag.grp { color: #c4b5fd; } }
+
+.qdone { border: 0; background: var(--brand-soft); color: var(--brand); width: 40px; height: 40px; border-radius: 50%; font-size: 20px; font-weight: 800; cursor: pointer; align-self: center; flex: none; }
+.qdone:active { background: var(--brand); color: #fff; }
+.card.next { border-left: 6px solid var(--c, var(--brand)); }
+.next-name { font-size: 22px; font-weight: 800; margin: 4px 0 2px; }
+.goal { height: 8px; border-radius: 4px; background: rgba(255,255,255,.25); overflow: hidden; margin-top: 6px; }
+.goal i { display: block; height: 100%; background: #fff; border-radius: 4px; }
+.ti2 { font-size: 22px; width: 28px; text-align: center; flex: none; }
+.tag.mk { background: rgba(202, 138, 4, .15); color: #a16207; }
+@media (prefers-color-scheme: dark) { .tag.mk { color: #fde047; } .goal i { background: #111536; } }

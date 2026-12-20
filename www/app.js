@@ -64,7 +64,7 @@ const DB = {
   clear(store) { return this.tx(store, 'readwrite', (s) => s.clear()); },
 };
 
-const DEFAULT_SETTINGS = { teacher: '', promptpay: '', cancelHours: 24, cancelPct: 50, travelMin: 30, remindMin: 60, defaultDur: 60 };
+const DEFAULT_SETTINGS = { teacher: '', promptpay: '', cancelHours: 24, cancelPct: 50, travelMin: 30, remindMin: 60, defaultDur: 60, monthGoal: 0, workStart: '09:00', workEnd: '20:00', backupDays: 7 };
 const freshState = () => ({ v: 1, students: [], lessons: [], packages: [], payments: [], docs: [], groups: [], settings: { ...DEFAULT_SETTINGS } });
 let S = freshState();
 
@@ -113,6 +113,25 @@ function collapse(list) {
   return out;
 }
 const groupNeedsMark = (l) => siblings(l).some(needsMark);
+// ----- make-up classes: a cancelled lesson flagged `makeup` is owed until a new lesson claims it (`madeUp`) -----
+const owedMakeups = () => collapse(S.lessons.filter((l) => l.status === 'cancel' && l.makeup && !l.madeUp).sort(byStart));
+const owedFor = (who, id) => owedMakeups().filter((l) => (who === 'group' ? l.gl && l.groupId === id : !l.gl && l.studentId === id));
+// Date of the oldest charge that payments have not yet covered (first in, first out).
+function oldestUnpaid(sid) {
+  const debits = [...S.lessons.filter((l) => l.studentId === sid && l.charge).map((l) => ({ d: l.date, a: l.charge })),
+    ...S.packages.filter((p) => p.studentId === sid && num(p.price)).map((p) => ({ d: p.date, a: num(p.price) }))].sort((a, b) => a.d.localeCompare(b.d));
+  let paid = S.payments.filter((p) => p.studentId === sid).reduce((a, p) => a + num(p.amount), 0);
+  for (const x of debits) { if (paid >= x.a - 0.005) { paid -= x.a; continue; } return x.d; }
+  return null;
+}
+const daysSince = (iso) => Math.round((parseISO(todayISO()) - parseISO(iso)) / 86400000);
+function countdown(ms) {
+  const m = Math.round(ms / 60000);
+  if (m < 60) return `${m} นาที`;
+  const h = Math.floor(m / 60), r = m % 60;
+  if (h < 24) return `${h} ชม.${r ? ' ' + r + ' นาที' : ''}`;
+  const d = Math.floor(h / 24); return `${d} วัน`;
+}
 
 // Fill in what a lesson costs when it is taught or cancelled.
 function settle(l, chargePct = 100) {
@@ -351,11 +370,11 @@ function lessonRow(l, { showDate = false, single = false } = {}) {
   let st = '';
   if (l.status === 'done') st = '<span class="status done">✓ สอนแล้ว</span>';
   else if (l.status === 'cancel') st = `<span class="status cancel">ยกเลิก${l.chargePct ? ` · คิด ${l.chargePct}%` : ''}</span>`;
-  else if (needsMark(l)) st = '<span class="status todo">รอบันทึก</span>';
+  else if (l.status === 'scheduled' && lessonStart(l) <= new Date()) st = `<button class="qdone" data-q="${l.id}" aria-label="สอนแล้ว">✓</button>`;
   const where = placeOf(l);
   return `<div class="lesson ${l.status === 'cancel' ? 'cancelled' : ''}" data-lesson="${l.id}" style="--c:${s.color || COLORS[0]}">
     <div class="time">${l.start}<small>${end}</small></div><div class="bar-c"></div>
-    <div class="grow"><div class="t1">${esc(stuName(l.studentId))}${l.gl && single ? ` <span class="tag grp">👥 ${esc(grpById(l.groupId)?.name || 'กลุ่ม')}</span>` : ''} <span class="tag ${l.mode}">${l.mode === 'online' ? 'ออนไลน์' : 'ออนไซต์'}</span></div>
+    <div class="grow"><div class="t1">${esc(stuName(l.studentId))}${l.makeupOf ? ' <span class="tag mk">ชดเชย</span>' : ''}${l.gl && single ? ` <span class="tag grp">👥 ${esc(grpById(l.groupId)?.name || 'กลุ่ม')}</span>` : ''} <span class="tag ${l.mode}">${l.mode === 'online' ? 'ออนไลน์' : 'ออนไซต์'}</span></div>
       <div class="t2">${[showDate && thDay(l.date), s.subject, where && !isLink(where) && where, l.topic].filter(Boolean).map(esc).join(' · ') || '&nbsp;'}</div></div>
     ${st}</div>`;
 }
@@ -366,18 +385,27 @@ function groupLessonRow(l, { showDate = false } = {}) {
   let st = '';
   if (sib.every((x) => x.status === 'cancel')) st = '<span class="status cancel">ยกเลิก</span>';
   else if (done) st = `<span class="status done">✓ มา ${done}/${sib.length}</span>`;
-  else if (groupNeedsMark(l)) st = '<span class="status todo">รอบันทึก</span>';
+  else if (groupNeedsMark(l)) st = '<span class="status todo">เช็คชื่อ ›</span>';
   const where = placeOf(l);
   const allCancel = sib.every((x) => x.status === 'cancel');
   return `<div class="lesson ${allCancel ? 'cancelled' : ''}" data-gl="${l.gl}" style="--c:${g.color || COLORS[0]}">
     <div class="time">${l.start}<small>${end}</small></div><div class="bar-c"></div>
-    <div class="grow"><div class="t1">👥 ${esc(g.name || 'คลาสกลุ่ม')} <span class="tag ${l.mode}">${l.mode === 'online' ? 'ออนไลน์' : 'ออนไซต์'}</span></div>
+    <div class="grow"><div class="t1">👥 ${esc(g.name || 'คลาสกลุ่ม')}${l.makeupOf ? ' <span class="tag mk">ชดเชย</span>' : ''} <span class="tag ${l.mode}">${l.mode === 'online' ? 'ออนไลน์' : 'ออนไซต์'}</span></div>
       <div class="t2">${[showDate && thDay(l.date), `${sib.length} คน`, g.subject, where && !isLink(where) && where, l.topic].filter(Boolean).map(esc).join(' · ')}</div></div>
     ${st}</div>`;
 }
 function bindLessons(root = document) {
   $$('[data-lesson]', root).forEach((el) => (el.onclick = () => lessonActionSheet(S.lessons.find((l) => l.id === el.dataset.lesson))));
   $$('[data-gl]', root).forEach((el) => (el.onclick = () => groupActionSheet(el.dataset.gl)));
+  $$('[data-q]', root).forEach((el) => (el.onclick = (e) => { e.stopPropagation(); quickDone(S.lessons.find((l) => l.id === el.dataset.q)); }));
+}
+// One tap "taught" from a list; details (topic/homework) can be added later by tapping the lesson.
+async function quickDone(l) {
+  if (!l || l.status !== 'scheduled') return;
+  l.status = 'done'; l.doneAt = Date.now(); settle(l, 100);
+  await save(); refresh();
+  const s = stuById(l.studentId) || {};
+  toast(`✓ ${stuName(l.studentId)} · ${s.billing === 'package' ? `เหลือ ${hrs(hoursLeft(s.id).left)}` : baht(l.charge)} — แตะคลาสเพื่อจดการบ้าน`);
 }
 function studentRow(s) {
   const bal = balanceOf(s.id);
@@ -411,44 +439,103 @@ function viewHome() {
   setTitle('วันนี้');
   const today = todayISO();
   const now = new Date();
+  const st = S.settings;
   const todays = collapse(S.lessons.filter((l) => l.date === today).sort(byStart));
-  const todo = collapse(S.lessons.filter((l) => needsMark(l) && l.date !== today).sort(byStart));
-  const upcoming = collapse(S.lessons.filter((l) => l.status === 'scheduled' && l.date > today && l.date <= addDays(today, 7)).sort(byStart));
+  const todayActive = todays.filter((l) => !siblings(l).every((x) => x.status === 'cancel'));
   const ws = weekStart(today);
   const weekHours = collapse(S.lessons.filter((l) => l.date >= ws && l.date <= addDays(ws, 6) && l.status !== 'cancel')).reduce((a, l) => a + l.dur / 60, 0);
-  const owing = activeStudents().map((s) => ({ s, b: balanceOf(s.id) })).filter((x) => x.b > 0.005).sort((a, b) => b.b - a.b);
   const totalOwing = S.students.reduce((a, s) => a + Math.max(0, balanceOf(s.id)), 0);
-  const lowPkg = activeStudents().filter((s) => s.billing === 'package').map((s) => ({ s, h: hoursLeft(s.id).left })).filter((x) => x.h <= 2);
+  const m = monthEarned(ymOf(today));
   const h = now.getHours();
   const greet = h < 12 ? 'อรุณสวัสดิ์' : h < 17 ? 'สวัสดีตอนบ่าย' : 'สวัสดีตอนเย็น';
-  const left = todays.filter((l) => l.status === 'scheduled' && lessonEnd(l) > now).length;
+  const upcomingAll = collapse(S.lessons.filter((l) => l.status === 'scheduled' && lessonEnd(l) > now && l.date <= addDays(today, 7)).sort(byStart));
+  const next = upcomingAll[0];
+  const goalPct = st.monthGoal ? Math.min(100, (m.total / st.monthGoal) * 100) : 0;
 
+  // ---- next class card ----
+  let nextCard = '';
+  if (next) {
+    const live = lessonStart(next) <= now;
+    const where = placeOf(next);
+    const isOnline = next.mode === 'online' || isLink(where);
+    const prevHw = next.gl
+      ? S.lessons.filter((x) => x.groupId === next.groupId && x.homework && x.gl !== next.gl && byStart(x, next) < 0).sort(byStart).at(-1)
+      : S.lessons.filter((x) => x.studentId === next.studentId && x.homework && byStart(x, next) < 0).sort(byStart).at(-1);
+    const day = next.date === today ? 'วันนี้' : next.date === addDays(today, 1) ? 'พรุ่งนี้' : thDay(next.date);
+    nextCard = `<div class="card next" style="--c:${lessonColor(next)}">
+      <div class="kv"><span class="small muted">${live ? '🔴 กำลังสอนอยู่' : 'คลาสถัดไป · อีก ' + countdown(lessonStart(next) - now)}</span><span class="tag ${next.mode}">${next.mode === 'online' ? 'ออนไลน์' : 'ออนไซต์'}</span></div>
+      <div class="next-name">${next.gl ? '👥 ' : ''}${esc(lessonTitle(next))}${next.gl ? ` <span class="small muted">${siblings(next).length} คน</span>` : ''}</div>
+      <div class="muted">${day} ${next.start}–${fromMin(toMin(next.start) + next.dur)}${where && !isLink(where) ? ' · ' + esc(where) : ''}</div>
+      ${next.plan ? `<div class="hw">📋 ${esc(next.plan)}</div>` : ''}
+      ${prevHw ? `<div class="hw"><b>การบ้านครั้งก่อน:</b> ${esc(prevHw.homework)}${prevHw.hwDone ? ' <span class="pill">ส่งแล้ว</span>' : ''}</div>` : ''}
+      <div class="btn-row">${where ? `<button class="btn ghost" id="nGo">${isOnline ? '💻 เปิดลิงก์' : '📍 นำทาง'}</button>` : ''}<button class="btn" id="nOpen">${live ? (next.gl ? '✓ เช็คชื่อ' : '✓ สอนแล้ว') : 'เปิดคลาส'}</button></div>
+    </div>`;
+  }
+
+  // ---- to-do box ----
+  const todo = [];
+  for (const l of collapse(S.lessons.filter(needsMark).sort(byStart))) todo.push(lessonRow(l, { showDate: l.date !== today }));
+  const withClassToday = new Set(S.lessons.filter((l) => l.date === today && l.status === 'scheduled').map((l) => l.studentId));
+  for (const sid of withClassToday) {
+    const last = S.lessons.filter((x) => x.studentId === sid && x.status === 'done').sort(byStart).at(-1);
+    if (last && last.homework && !last.hwDone) todo.push(`<div class="row" data-hw="${last.id}"><span class="ti2">📝</span><div class="grow"><div class="t1">ตรวจการบ้าน ${esc(stuName(sid))}</div><div class="t2">${esc(last.homework)}</div></div><span class="link-btn small">ส่งแล้ว ✓</span></div>`);
+  }
+  for (const s of S.students) {
+    const b = balanceOf(s.id); if (b <= 0.005) continue;
+    const since = oldestUnpaid(s.id); const d = since ? daysSince(since) : 0;
+    if (d >= 7) todo.push(`<div class="row" data-owe="${s.id}"><span class="ti2">💰</span><div class="grow"><div class="t1">${esc(stuFull(s))} ค้าง ${baht(b)}</div><div class="t2">ค้างมา ${d} วัน · แตะเพื่อส่งใบสรุป/บันทึกรับเงิน</div></div><span class="muted">›</span></div>`);
+  }
+  for (const s of activeStudents().filter((x) => x.billing === 'package')) {
+    const left = hoursLeft(s.id).left;
+    if (left <= 2) todo.push(`<div class="row" data-pk="${s.id}"><span class="ti2">⏱️</span><div class="grow"><div class="t1">แพ็กเกจ ${esc(stuName(s.id))} ${left <= 0 ? 'หมดแล้ว' : 'เหลือ ' + hrs(left)}</div><div class="t2">แจ้งผู้ปกครองต่อแพ็กเกจ · แตะเพื่อบันทึกแพ็กเกจใหม่</div></div><span class="muted">›</span></div>`);
+  }
+  for (const o of owedMakeups()) todo.push(`<div class="row" data-mu="${o.id}"><span class="ti2">🔁</span><div class="grow"><div class="t1">ติดชดเชย ${esc(lessonTitle(o))} ${hrs(o.dur / 60)}</div><div class="t2">ยกเลิกเมื่อ ${thDay(o.date)}${o.cancelReason ? ' · ' + esc(o.cancelReason) : ''} · แตะเพื่อลงคลาสชดเชย</div></div><span class="muted">›</span></div>`);
+  const bdays = S.lastBackup ? daysSince(S.lastBackup) : null;
+  if (S.lessons.length && st.backupDays && (bdays === null || bdays >= st.backupDays)) todo.push(`<div class="row" id="bk"><span class="ti2">💾</span><div class="grow"><div class="t1">${bdays === null ? 'ยังไม่เคยสำรองข้อมูล' : `ไม่ได้สำรองข้อมูลมา ${bdays} วัน`}</div><div class="t2">แตะเพื่อส่งไฟล์สำรองเข้า LINE Keep / Google Drive</div></div><span class="muted">›</span></div>`);
+
+  const rest = todays.filter((l) => l !== next);
   view(`
     <div class="card hero">
-      <div class="small muted">${greet}${S.settings.teacher ? ' ครู' + esc(S.settings.teacher) : ''} · ${TH_DAYS_FULL[now.getDay()]} ${thDate(today)}</div>
-      <div class="big">${todays.filter((l) => l.status !== 'cancel').length ? `วันนี้มี ${todays.filter((l) => l.status !== 'cancel').length} คลาส` : 'วันนี้ไม่มีคลาส'}</div>
+      <div class="small muted">${greet}${st.teacher ? ' ครู' + esc(st.teacher) : ''} · ${TH_DAYS_FULL[now.getDay()]} ${thDate(today)}</div>
+      <div class="kv" style="align-items:baseline;margin-top:4px"><span class="small muted">รายได้${TH_MONTHS_FULL[now.getMonth()]}</span>
+        ${st.monthGoal ? `<span class="small muted">เป้า ${baht(st.monthGoal)}</span>` : '<button class="link-btn small" id="setGoal" style="color:inherit;padding:0;text-decoration:underline">ตั้งเป้ารายได้</button>'}</div>
+      <div class="big num">${baht(m.total)}${st.monthGoal ? ` <span class="small" style="font-weight:600;opacity:.85">${Math.round(goalPct)}%</span>` : ''}</div>
+      ${st.monthGoal ? `<div class="goal"><i style="width:${goalPct}%"></i></div>` : ''}
       <div class="stats" style="margin-top:10px">
-        <div class="stat"><div class="v">${left}</div><div class="l">คลาสที่เหลือวันนี้</div></div>
-        <div class="stat"><div class="v">${nf.format(Math.round(weekHours * 10) / 10)}</div><div class="l">ชม.สอนสัปดาห์นี้</div></div>
-        <div class="stat"><div class="v">${baht(totalOwing)}</div><div class="l">ค้างรับทั้งหมด</div></div>
+        <div class="stat"><div class="v">${todayActive.length}</div><div class="l">คลาสวันนี้</div></div>
+        <div class="stat"><div class="v">${nf.format(Math.round(weekHours * 10) / 10)}</div><div class="l">ชม.สัปดาห์นี้</div></div>
+        <div class="stat"><div class="v">${baht(totalOwing)}</div><div class="l">ค้างรับ</div></div>
       </div>
     </div>
-
-    ${todo.length ? `<div class="section-title"><span class="warn">รอบันทึก ${todo.length} คลาส</span><span class="small">แตะเพื่อกด "สอนแล้ว"</span></div>
-      <div class="list">${todo.map((l) => lessonRow(l, { showDate: true })).join('')}</div>` : ''}
-
+    ${nextCard}
+    <div class="section-title">ต้องทำ ${todo.length ? `<span class="pill overdue">${todo.length}</span>` : ''}</div>
+    <div class="list">${todo.length ? todo.join('') : '<div class="empty">เรียบร้อยหมดแล้ว ✨</div>'}</div>
     <div class="section-title">ตารางวันนี้ <a class="link-btn" href="#/schedule">ทั้งสัปดาห์</a></div>
-    <div class="list">${todays.length ? todays.map((l) => lessonRow(l)).join('') : '<div class="empty">ว่างทั้งวัน ☕ กด ＋ เพื่อลงคลาส</div>'}</div>
-
-    ${lowPkg.length ? `<div class="section-title">แพ็กเกจใกล้หมด</div><div class="list">${lowPkg.map((x) => `<a class="row" href="#/student/${x.s.id}" style="--c:${x.s.color}"><div class="avatar">${esc(initial(x.s))}</div>
-      <div class="grow"><div class="t1">${esc(stuFull(x.s))}</div><div class="t2">ควรแจ้งต่อแพ็กเกจ</div></div><span class="pill ${x.h <= 0 ? 'overdue' : 'soon'}">เหลือ ${hrs(x.h)}</span></a>`).join('')}</div>` : ''}
-
-    ${owing.length ? `<div class="section-title">ค้างจ่าย <a class="link-btn" href="#/money">ดูทั้งหมด</a></div><div class="list">${owing.slice(0, 5).map((x) => studentRow(x.s)).join('')}</div>` : ''}
-
-    <div class="section-title">7 วันข้างหน้า</div>
-    <div class="list">${upcoming.length ? upcoming.slice(0, 12).map((l) => lessonRow(l, { showDate: true })).join('') : '<div class="empty">ยังไม่มีคลาสล่วงหน้า</div>'}</div>
+    <div class="list">${rest.length ? rest.map((l) => lessonRow(l)).join('') : `<div class="empty">${todays.length ? 'ไม่มีคลาสอื่นวันนี้' : 'ว่างทั้งวัน ☕ กด ＋ เพื่อลงคลาส'}</div>`}</div>
+    ${upcomingAll.filter((l) => l.date > today && l !== next).length ? `<div class="section-title">7 วันข้างหน้า</div>
+      <div class="list">${upcomingAll.filter((l) => l.date > today && l !== next).slice(0, 8).map((l) => lessonRow(l, { showDate: true })).join('')}</div>` : ''}
   `);
+  if (next) {
+    const where = placeOf(next);
+    const g = $('#nGo'); if (g) g.onclick = () => openExternal(next.mode === 'online' || isLink(where) ? (isLink(where) ? where : 'https://' + where) : mapUrl(where));
+    $('#nOpen').onclick = () => (next.gl ? groupActionSheet(next.gl) : lessonActionSheet(next));
+  }
+  const sg = $('#setGoal'); if (sg) sg.onclick = () => goalSheet();
+  $$('[data-hw]').forEach((el) => (el.onclick = async () => { const l = S.lessons.find((x) => x.id === el.dataset.hw); l.hwDone = true; await save(); refresh(); toast('บันทึกว่าส่งการบ้านแล้ว'); }));
+  $$('[data-owe]').forEach((el) => (el.onclick = () => oweSheet(el.dataset.owe)));
+  $$('[data-pk]').forEach((el) => (el.onclick = () => packageSheet(el.dataset.pk)));
+  $$('[data-mu]').forEach((el) => (el.onclick = () => makeupSheet(S.lessons.find((x) => x.id === el.dataset.mu))));
+  const bk = $('#bk'); if (bk) bk.onclick = exportBackup;
   bindLessons();
+  clearTimeout(viewHome._t); viewHome._t = setTimeout(() => { if (!sheetOpen && (location.hash === '' || location.hash === '#/')) refresh(); }, 60000);
+}
+function goalSheet() {
+  openSheet(`<h2>เป้ารายได้ต่อเดือน</h2>
+    <input class="input amount-input num" id="mg" inputmode="decimal" value="${S.settings.monthGoal || ''}" placeholder="0">
+    <div class="btn-row"><button class="btn" id="saveMg">บันทึก</button></div>`, (root) => {
+    setTimeout(() => $('#mg', root).focus(), 250);
+    $('#saveMg', root).onclick = async () => { S.settings.monthGoal = Math.max(0, num($('#mg', root).value)); await save(); closeSheet(); refresh(); };
+  });
 }
 
 let schedWeek = null;
@@ -471,13 +558,14 @@ function viewSchedule() {
     ${ws !== weekStart(today) ? '<div style="text-align:center"><button class="link-btn" id="thisW">กลับไปสัปดาห์นี้</button></div>' : ''}
     ${days.map((d) => { const ls = inWeek.filter((l) => l.date === d); return `<div class="day-head ${d === today ? 'today' : ''}" id="d-${d}"><span>${TH_DAYS_FULL[parseISO(d).getDay()]} ${thDate(d)}${d === today ? ' · วันนี้' : ''}</span><button class="link-btn small" data-add="${d}">＋</button></div>
       <div class="list">${ls.length ? ls.map((l) => lessonRow(l)).join('') : '<div class="empty" style="padding:10px">—</div>'}</div>`; }).join('')}
-    <button class="btn ghost block" id="copyW" style="margin-top:6px">คัดลอกตารางสัปดาห์นี้ไปสัปดาห์หน้า</button>
+    <div class="btn-row"><button class="btn ghost" id="freeB">🕐 หาเวลาว่าง</button><button class="btn ghost" id="copyW">คัดลอกไปสัปดาห์หน้า</button></div>
   `);
   $('#pw').onclick = () => { schedWeek = addDays(ws, -7); render(); };
   $('#nw').onclick = () => { schedWeek = addDays(ws, 7); render(); };
   const tw = $('#thisW'); if (tw) tw.onclick = () => { schedWeek = null; render(); };
   $$('[data-day]').forEach((b) => (b.onclick = () => { const el = $('#d-' + b.dataset.day); window.scrollTo({ top: el.offsetTop - 70, behavior: 'smooth' }); }));
   $$('[data-add]').forEach((b) => (b.onclick = () => lessonSheet(null, { date: b.dataset.add })));
+  $('#freeB').onclick = () => freeSlotsSheet();
   $('#copyW').onclick = async () => {
     // Copy every member's lesson (a group class keeps its members together under a new key).
     const src = inWeekAll.filter((l) => !(l.gl ? siblings(l).every((x) => x.status === 'cancel') : l.status === 'cancel'));
@@ -544,7 +632,9 @@ async function viewStudent(id) {
 
   let body = '';
   if (tab === 'lessons') {
-    body = `${pendingMark.length ? `<div class="section-title"><span class="warn">รอบันทึก</span></div><div class="list">${pendingMark.map((l) => lessonRow(l, { showDate: true, single: true })).join('')}</div>` : ''}
+    const owed = owedFor('one', id);
+    body = `${owed.length ? `<div class="section-title"><span class="warn">ติดชดเชย ${owed.length} คลาส</span></div><div class="list">${owed.map((o) => `<div class="row" data-mu="${o.id}"><span class="ti2">🔁</span><div class="grow"><div class="t1">ยกเลิก ${thDay(o.date)} ${o.start} · ${hrs(o.dur / 60)}</div><div class="t2">${esc(o.cancelReason || '')} · แตะเพื่อลงคลาสชดเชย</div></div><span class="muted">›</span></div>`).join('')}</div>` : ''}
+      ${pendingMark.length ? `<div class="section-title"><span class="warn">รอบันทึก</span></div><div class="list">${pendingMark.map((l) => lessonRow(l, { showDate: true, single: true })).join('')}</div>` : ''}
       <div class="section-title">คลาสถัดไป <button class="link-btn" id="addL2">＋ ลงคลาส</button></div>
       <div class="list">${upcoming.length ? upcoming.map((l) => lessonRow(l, { showDate: true, single: true })).join('') : '<div class="empty">ยังไม่มีคลาสล่วงหน้า</div>'}</div>
       <div class="section-title">บันทึกการเรียน & การบ้าน <span class="small">${history.length} ครั้ง</span></div>
@@ -617,6 +707,7 @@ async function viewStudent(id) {
   const up = $('#upDoc'); if (up) up.onchange = (e) => addDocs(id, [...e.target.files]);
   $$('[data-doc]').forEach((el) => (el.onclick = () => docSheet(S.docs.find((d) => d.id === el.dataset.doc))));
   const en = $('#editNote'); if (en) en.onclick = () => noteSheet(s);
+  $$('[data-mu]').forEach((el) => (el.onclick = () => makeupSheet(S.lessons.find((x) => x.id === el.dataset.mu))));
   bindLessons();
 }
 
@@ -685,6 +776,10 @@ function viewSettings() {
         <div><label class="f" style="margin-top:0">คิดค่าเรียน (%)</label><input class="input" id="cp" inputmode="numeric" value="${st.cancelPct}"></div></div>
       <div class="two"><div><label class="f">เผื่อเวลาเดินทาง (นาที)</label><input class="input" id="tm" inputmode="numeric" value="${st.travelMin}"></div>
         <div><label class="f">ความยาวคลาสปกติ (นาที)</label><input class="input" id="dd" inputmode="numeric" value="${st.defaultDur}"></div></div>
+      <div class="two"><div><label class="f">เริ่มรับสอน</label><input type="time" class="input" id="ws" value="${st.workStart}"></div>
+        <div><label class="f">สอนถึง</label><input type="time" class="input" id="we" value="${st.workEnd}"></div></div>
+      <div class="two"><div><label class="f">เป้ารายได้/เดือน (บาท)</label><input class="input" id="mg" inputmode="numeric" value="${st.monthGoal || ''}" placeholder="ไม่ตั้ง"></div>
+        <div><label class="f">เตือนสำรองข้อมูลทุก (วัน)</label><input class="input" id="bd" inputmode="numeric" value="${st.backupDays}"></div></div>
       ${isNative ? `<label class="f">แจ้งเตือนก่อนคลาส (นาที, 0 = ไม่เตือน)</label><input class="input" id="rm" inputmode="numeric" value="${st.remindMin}">` : ''}
       <button class="btn block" id="saveSet" style="margin-top:14px">บันทึกการตั้งค่า</button>
     </div>
@@ -701,7 +796,7 @@ function viewSettings() {
 
     <div class="section-title">ล้างข้อมูล</div>
     <button class="btn danger block" id="wipe">ลบข้อมูลทั้งหมดในเครื่องนี้</button>
-    <p class="small muted" style="text-align:center;margin-top:20px">TutorNote v1.1 · ${isNative ? 'Android' : 'PWA'}</p>
+    <p class="small muted" style="text-align:center;margin-top:20px">TutorNote v1.2 · ${isNative ? 'Android' : 'PWA'}</p>
   `);
   $('#saveSet').onclick = async () => {
     const pp = $('#pp').value.replace(/\D/g, '');
@@ -710,6 +805,7 @@ function viewSettings() {
       teacher: $('#tn').value.trim(), promptpay: pp,
       cancelHours: Math.max(0, num($('#ch').value)), cancelPct: Math.min(100, Math.max(0, num($('#cp').value))),
       travelMin: Math.max(0, num($('#tm').value)), defaultDur: Math.max(15, num($('#dd').value) || 60),
+      workStart: $('#ws').value || '09:00', workEnd: $('#we').value || '20:00', monthGoal: Math.max(0, num($('#mg').value)), backupDays: Math.max(0, num($('#bd').value)),
       remindMin: $('#rm') ? Math.max(0, num($('#rm').value)) : S.settings.remindMin,
     });
     await save(); toast('บันทึกแล้ว');
@@ -848,6 +944,7 @@ function lessonSheet(l = null, preset = {}) {
     <div class="seg" id="lmode"><button type="button" class="plain ${l.mode !== 'online' ? 'on' : ''}" data-v="onsite">📍 ออนไซต์</button><button type="button" class="plain ${l.mode === 'online' ? 'on' : ''}" data-v="online">💻 ออนไลน์</button></div>
     <label class="f" id="placeLbl">สถานที่</label><input class="input" id="lp" value="${esc(l.place)}">
     ${isNew ? `<label class="f">ทำซ้ำทุกสัปดาห์</label><div class="chips" data-group="rep">${[[1, 'ครั้งเดียว'], [4, '4 สัปดาห์'], [8, '8 สัปดาห์'], [12, '12 สัปดาห์']].map(([v, t]) => `<button type="button" class="chip ${v === 1 ? 'on' : ''}" data-v="${v}">${t}</button>`).join('')}</div>` : ''}
+    ${isNew ? '<div id="muBox"></div>' : ''}
     <label class="f">แผนการสอน (ไม่บังคับ)</label><input class="input" id="lpl" value="${esc(l.plan || '')}" placeholder="เช่น ทบทวนบทที่ 3 ก่อนสอบ">
     <div id="warn"></div>
     <div class="btn-row">${!isNew ? '<button class="btn danger" id="delL">ลบ</button>' : ''}<button class="btn" id="saveL">บันทึก</button></div>
@@ -871,6 +968,19 @@ function lessonSheet(l = null, preset = {}) {
     });
     const mk = $('#mkG', root); if (mk) mk.onclick = () => swapSheet(() => groupSheet());
     wireSeg(root, 'lmode', updPlace); updPlace();
+    // Offer to count this lesson as a make-up for an owed cancellation.
+    let muSel = preset.makeupFor || '';
+    const updMu = () => {
+      const box = $('#muBox', root); if (!box) return;
+      const owed = who === 'group' ? (curGroup() ? owedFor('group', curGroup().id) : []) : owedFor('one', chipVal(root, 'stu'));
+      if (!owed.some((o) => siblings(o).some((x) => x.id === muSel))) muSel = '';
+      if (muSel) muSel = owed.find((o) => siblings(o).some((x) => x.id === muSel)).id;
+      box.innerHTML = owed.length ? `<label class="f">เป็นคลาสชดเชยไหม</label><div class="chips" id="muChips"><button type="button" class="chip ${muSel ? '' : 'on'}" data-v="">ไม่ใช่</button>${owed.map((o) => `<button type="button" class="chip ${o.id === muSel ? 'on' : ''}" data-v="${o.id}">ชดเชยวันที่ ${thDay(o.date)}</button>`).join('')}</div>` : '';
+      const mc = $('#muChips', root);
+      if (mc) mc.onclick = (e) => { const c = e.target.closest('.chip'); if (!c) return; muSel = c.dataset.v; $$('.chip', mc).forEach((x) => x.classList.toggle('on', x === c)); };
+    };
+    updMu();
+    root.addEventListener('click', (e) => { if (e.target.closest('[data-group="stu"],[data-group="grp"],#who')) setTimeout(updMu, 0); });
     const collect = () => {
       const dv = chipVal(root, 'dur');
       const dur = dv === 'x' ? Math.round(num($('#ldx', root).value)) : Number(dv);
@@ -897,11 +1007,16 @@ function lessonSheet(l = null, preset = {}) {
         $('#warn', root).scrollIntoView({ behavior: 'smooth', block: 'center' });
         return;
       }
+      const owedL = isNew && muSel ? S.lessons.find((x) => x.id === muSel) : null;
+      if (owedL) occ[0].makeupOf = owedL.id;
+      let firstId = occ[0].id;
       if (isNew && g) {
         const place = n.place || (n.mode === 'online' ? g.link : g.address) || '';
         const members = g.members.filter((m) => stuById(m) && !stuById(m).archived);
-        for (const o of occ) for (const m of members) S.lessons.push({ ...o, id: uid(), studentId: m, place, rate: g.rate === '' || g.rate == null ? null : num(g.rate) });
+        let k = 0;
+        for (const o of occ) for (const m of members) { const id = uid(); if (!k++) firstId = id; S.lessons.push({ ...o, id, studentId: m, place, rate: g.rate === '' || g.rate == null ? null : num(g.rate) }); }
       } else if (isNew) S.lessons.push(...occ);
+      if (owedL) for (const x of siblings(owedL)) x.madeUp = firstId;
       else {
         // Editing a group class changes the time/place for every member.
         for (const x of siblings(l)) {
@@ -932,6 +1047,8 @@ async function deleteLesson(l) {
     if (!confirm(`ลบ${what}? (ถ้าขอยกเลิก แนะนำให้กด "ยกเลิก" แทน เพื่อเก็บประวัติ)`)) return;
     const ids = new Set(base); S.lessons = S.lessons.filter((x) => !ids.has(x.id));
   }
+  // A deleted make-up lesson means the cancellation is owed again.
+  for (const x of S.lessons) if (x.madeUp && !S.lessons.some((y) => y.id === x.madeUp || (y.makeupOf && y.makeupOf === x.id))) delete x.madeUp;
   await save(); closeSheet(); refresh(); toast('ลบแล้ว');
 }
 
@@ -1005,7 +1122,7 @@ function lessonActionSheet(l) {
       shareText(lines.join('\n'));
     };
     $('#undo', root).onclick = async () => {
-      l.status = 'scheduled'; unsettle(l); delete l.cancelReason;
+      l.status = 'scheduled'; unsettle(l); delete l.cancelReason; delete l.makeup; delete l.madeUp;
       await save(); closeSheet(); refresh(); toast('กลับเป็นยังไม่สอนแล้ว');
     };
     $('#edit', root).onclick = () => swapSheet(() => lessonSheet(l));
@@ -1029,7 +1146,8 @@ function cancelSheet(l, whole = false) {
     <label class="f">คิดค่าเรียน</label>
     <div class="chips" data-group="pct">${opts.map((p) => `<button type="button" class="chip ${p === def ? 'on' : ''}" data-v="${p}">${p === 0 ? 'ไม่คิด' : p + '%'}</button>`).join('')}</div>
     <p class="small muted" id="amtHint"></p>
-    <label class="check"><input type="checkbox" id="mk"> ลงคลาสชดเชยต่อเลย</label>
+    <label class="check"><input type="checkbox" id="mu"> ต้องสอนชดเชยให้ (แอพจะเตือนจนกว่าจะลงคลาสชดเชย)</label>
+    <label class="check"><input type="checkbox" id="mk"> ลงคลาสชดเชยตอนนี้เลย</label>
     <div class="btn-row"><button class="btn" id="ok">ยืนยันยกเลิก</button></div>
   `, (root) => {
     const hint = () => {
@@ -1039,6 +1157,7 @@ function cancelSheet(l, whole = false) {
         : (s.billing === 'package' ? `หักชั่วโมงแพ็กเกจ ${hrs(l.dur / 60 * p / 100)}` : `คิดค่าเรียน ${baht(rate * l.dur / 60 * p / 100)}`);
     };
     wireChips(root, (g, v) => {
+      if (g === 'who') $('#mu', root).checked = v === 'ครูยกเลิก' || v === 'วันหยุด';
       if (g === 'who' && (v === 'ครูยกเลิก' || v === 'วันหยุด')) { $$('[data-group="pct"] .chip', root).forEach((c) => c.classList.toggle('on', c.dataset.v === '0')); }
       if (g === 'who' && v === 'นักเรียนไม่มา') { $$('[data-group="pct"] .chip', root).forEach((c) => c.classList.toggle('on', c.dataset.v === String(late ? Math.max(def, S.settings.cancelPct) : 0))); }
       hint();
@@ -1047,12 +1166,12 @@ function cancelSheet(l, whole = false) {
     $('#ok', root).onclick = async () => {
       const pct = Number(chipVal(root, 'pct'));
       for (const x of list) {
-        x.status = 'cancel'; x.cancelReason = chipVal(root, 'who');
+        x.status = 'cancel'; x.cancelReason = chipVal(root, 'who'); x.makeup = $('#mu', root).checked || $('#mk', root).checked; delete x.madeUp;
         if (pct) settle(x, pct); else { unsettle(x); x.chargePct = 0; }
       }
       await save();
       const mk = $('#mk', root).checked;
-      if (mk) swapSheet(() => lessonSheet(null, isGroup ? { groupId: l.groupId, date: addDays(l.date, 1) } : { studentId: l.studentId, date: addDays(l.date, 1) }));
+      if (mk) swapSheet(() => lessonSheet(null, isGroup ? { groupId: l.groupId, date: addDays(l.date, 1), makeupFor: l.id } : { studentId: l.studentId, date: addDays(l.date, 1), makeupFor: l.id }));
       else { closeSheet(); refresh(); toast('ยกเลิกคลาสแล้ว'); }
       if (mk) setTimeout(refresh, 100);
     };
@@ -1215,6 +1334,7 @@ function viewGroup(id) {
       <div class="stat"><div class="v">${monthN}</div><div class="l">คลาสเดือนนี้</div></div>
       <div class="stat"><div class="v ${owing > 0.005 ? 'danger' : 'in'}">${baht(owing)}</div><div class="l">ค้างจ่ายรวม</div></div>
     </div>
+    ${owedFor('group', id).map((o) => `<div class="list"><div class="row" data-mu="${o.id}"><span class="ti2">🔁</span><div class="grow"><div class="t1">ติดชดเชย ${thDay(o.date)} ${o.start}</div><div class="t2">แตะเพื่อลงคลาสชดเชยทั้งกลุ่ม</div></div><span class="muted">›</span></div></div>`).join('')}
     ${pending.length ? `<div class="section-title"><span class="warn">รอเช็คชื่อ</span></div><div class="list">${pending.map((l) => lessonRow(l, { showDate: true })).join('')}</div>` : ''}
     <div class="section-title">คลาสถัดไป <button class="link-btn" id="gL2">＋ ลงคลาส</button></div>
     <div class="list">${upcoming.length ? upcoming.map((l) => lessonRow(l, { showDate: true })).join('') : '<div class="empty">ยังไม่มีคลาสล่วงหน้า</div>'}</div>
@@ -1231,6 +1351,7 @@ function viewGroup(id) {
   const gl = $('#gLink'); if (gl) gl.onclick = () => openExternal(g.link);
   const gmp = $('#gMap'); if (gmp) gmp.onclick = () => openExternal(mapUrl(g.address));
   $('#gAdd').onclick = () => bulkStudentSheet(id);
+  $$('[data-mu]').forEach((el) => (el.onclick = () => makeupSheet(S.lessons.find((x) => x.id === el.dataset.mu))));
   $('#gOwe').onclick = () => {
     const ymL = monthLabel(ym);
     const lines = [`📋 สรุปค่าเรียน ${g.name} (ณ ${thDate(todayISO())})`];
@@ -1339,11 +1460,67 @@ function groupActionSheet(glKey) {
       shareText(L.join('\n'));
     };
     $('#undo', root).onclick = async () => {
-      for (const x of sib) { x.status = 'scheduled'; unsettle(x); delete x.cancelReason; }
+      for (const x of sib) { x.status = 'scheduled'; unsettle(x); delete x.cancelReason; delete x.makeup; delete x.madeUp; }
       await save(); closeSheet(); refresh(); toast('กลับเป็นยังไม่สอนแล้ว');
     };
     $('#edit', root).onclick = () => swapSheet(() => lessonSheet(l));
   });
+}
+
+// ---------- make-up & free time ----------
+function makeupSheet(o) {
+  if (!o) return;
+  openSheet(`<h2>คลาสชดเชย: ${esc(lessonTitle(o))}</h2>
+    <p class="muted" style="margin-top:-6px">ยกเลิกเมื่อ ${TH_DAYS_FULL[parseISO(o.date).getDay()]} ${thDate(o.date)} ${o.start} · ${hrs(o.dur / 60)}${o.cancelReason ? ' · ' + esc(o.cancelReason) : ''}</p>
+    <button class="btn block" id="m1">🗓️ ลงคลาสชดเชย</button>
+    <button class="btn ghost block" id="m3" style="margin-top:8px">🕐 ดูเวลาว่างของครู</button>
+    <button class="btn ghost block" id="m2" style="margin-top:8px">ไม่ต้องชดเชยแล้ว</button>`, (root) => {
+    $('#m1', root).onclick = () => swapSheet(() => lessonSheet(null, o.gl ? { groupId: o.groupId, makeupFor: o.id, date: addDays(todayISO(), 1) } : { studentId: o.studentId, makeupFor: o.id, date: addDays(todayISO(), 1) }));
+    $('#m3', root).onclick = () => swapSheet(() => freeSlotsSheet(o.dur));
+    $('#m2', root).onclick = async () => { for (const x of siblings(o)) x.makeup = false; await save(); closeSheet(); refresh(); toast('ลบออกจากรายการชดเชยแล้ว'); };
+  });
+}
+// Free gaps between lessons within working hours.
+function freeSlots(fromISO, days, minLen) {
+  const st = S.settings, out = [];
+  const w0 = toMin(st.workStart || '09:00'), w1 = toMin(st.workEnd || '20:00');
+  const now = new Date();
+  for (let i = 0; i < days; i++) {
+    const d = addDays(fromISO, i);
+    let start = w0;
+    if (d === todayISO()) start = Math.max(w0, Math.ceil((now.getHours() * 60 + now.getMinutes()) / 30) * 30);
+    const busy = collapse(S.lessons.filter((l) => l.date === d && !siblings(l).every((x) => x.status === 'cancel')))
+      .map((l) => [toMin(l.start), toMin(l.start) + l.dur]).sort((a, b) => a[0] - b[0]);
+    const slots = []; let cur = start;
+    for (const [b0, b1] of busy) { if (b0 - cur >= minLen) slots.push([cur, b0]); cur = Math.max(cur, b1); }
+    if (w1 - cur >= minLen) slots.push([cur, w1]);
+    if (slots.length) out.push({ d, slots });
+  }
+  return out;
+}
+function freeSlotsSheet(minLen = 60) {
+  let range = 'this', len = [60, 90, 120].includes(minLen) ? minLen : 60;
+  const draw = () => {
+    const today = todayISO();
+    const from = range === 'this' ? today : addDays(weekStart(today), 7);
+    const days = range === 'this' ? 7 : 7;
+    const list = freeSlots(from, days, len);
+    const lines = list.map((x) => `• ${TH_DAYS[parseISO(x.d).getDay()]} ${thDate(x.d)}: ${x.slots.map(([a, b]) => `${fromMin(a)}–${fromMin(b)}`).join(', ')}`);
+    const text = `${S.settings.teacher ? 'ครู' + S.settings.teacher : 'ครู'}ว่างช่วงนี้ค่ะ (คลาส ${len >= 60 ? len / 60 + ' ชม.' : len + ' นาที'})\n${lines.join('\n') || '— ไม่มีช่วงว่าง —'}\nสะดวกวันไหนแจ้งได้เลยนะคะ 😊`;
+    openSheet(`<h2>หาเวลาว่าง</h2>
+      <div class="seg" id="fr"><button type="button" class="plain ${range === 'this' ? 'on' : ''}" data-v="this">7 วันนี้</button><button type="button" class="plain ${range === 'next' ? 'on' : ''}" data-v="next">สัปดาห์หน้า</button></div>
+      <label class="f">ยาวอย่างน้อย</label><div class="chips" data-group="len">${[60, 90, 120].map((v) => `<button type="button" class="chip ${v === len ? 'on' : ''}" data-v="${v}">${v / 60} ชม.</button>`).join('')}</div>
+      <div class="list" style="margin-top:12px">${list.length ? list.map((x) => `<div class="row" style="cursor:default"><div class="grow"><div class="t1">${TH_DAYS_FULL[parseISO(x.d).getDay()]} ${thDate(x.d)}</div>
+        <div class="t2" style="white-space:normal">${x.slots.map(([a, b]) => `${fromMin(a)}–${fromMin(b)}`).join(' · ')}</div></div></div>`).join('') : '<div class="empty">ไม่มีช่วงว่างพอ</div>'}</div>
+      <p class="small muted">ช่วงเวลาทำงาน ${S.settings.workStart}–${S.settings.workEnd} น. (แก้ได้ที่ตั้งค่า)</p>
+      <div class="btn-row"><button class="btn" id="fsh">📤 ส่งให้ผู้ปกครอง</button><button class="btn ghost" id="fcp">📋 คัดลอก</button></div>`, (root) => {
+      wireSeg(root, 'fr', (v) => { range = v; draw(); });
+      wireChips(root, (g, v) => { len = Number(v); draw(); });
+      $('#fsh', root).onclick = () => shareText(text);
+      $('#fcp', root).onclick = () => copyText(text);
+    });
+  };
+  draw();
 }
 
 // ---------- money ----------
