@@ -65,7 +65,7 @@ const DB = {
 };
 
 const DEFAULT_SETTINGS = { teacher: '', promptpay: '', cancelHours: 24, cancelPct: 50, travelMin: 30, remindMin: 60, defaultDur: 60 };
-const freshState = () => ({ v: 1, students: [], lessons: [], packages: [], payments: [], docs: [], settings: { ...DEFAULT_SETTINGS } });
+const freshState = () => ({ v: 1, students: [], lessons: [], packages: [], payments: [], docs: [], groups: [], settings: { ...DEFAULT_SETTINGS } });
 let S = freshState();
 
 async function load() {
@@ -94,14 +94,28 @@ const rateOf = (s, mode) => num(mode === 'online' ? s.rateOnline : s.rateOnsite)
 const placeOf = (l) => l.place || (l.mode === 'online' ? stuById(l.studentId)?.link : stuById(l.studentId)?.address) || '';
 const isLink = (s) => /^https?:\/\//i.test(String(s || '').trim());
 const needsMark = (l) => l.status === 'scheduled' && lessonEnd(l) < new Date();
+// ----- groups: a group class is one lesson per member sharing the same `gl` key -----
+const grpById = (id) => S.groups.find((g) => g.id === id);
+const activeGroups = () => S.groups.filter((g) => !g.archived).sort((a, b) => a.name.localeCompare(b.name, 'th'));
+const siblings = (l) => (l.gl ? S.lessons.filter((x) => x.gl === l.gl) : [l]);
+const lessonTitle = (l) => (l.gl ? (grpById(l.groupId)?.name || 'คลาสกลุ่ม') : stuName(l.studentId));
+const lessonColor = (l) => (l.gl ? (grpById(l.groupId)?.color || COLORS[0]) : stuColor(l.studentId));
+// Show each group class once in lists.
+function collapse(list) {
+  const seen = new Set(), out = [];
+  for (const l of list) { if (l.gl) { if (seen.has(l.gl)) continue; seen.add(l.gl); } out.push(l); }
+  return out;
+}
+const groupNeedsMark = (l) => siblings(l).some(needsMark);
 
 // Fill in what a lesson costs when it is taught or cancelled.
 function settle(l, chargePct = 100) {
   const s = stuById(l.studentId) || {};
   const h = (l.dur / 60) * (chargePct / 100);
+  const rate = l.rate != null && l.rate !== '' ? num(l.rate) : rateOf(s, l.mode);
   l.chargePct = chargePct;
   if (s.billing === 'package') { l.bill = 'package'; l.hoursUsed = h; l.charge = 0; }
-  else { l.bill = 'session'; l.hoursUsed = 0; l.charge = Math.round(rateOf(s, l.mode) * h * 100) / 100; }
+  else { l.bill = 'session'; l.hoursUsed = 0; l.charge = Math.round(rate * h * 100) / 100; }
 }
 function unsettle(l) { delete l.bill; delete l.hoursUsed; delete l.charge; delete l.chargePct; }
 
@@ -122,9 +136,10 @@ function hoursLeft(sid) {
   return { bought, used, left: bought - used };
 }
 function monthEarned(ym) {
-  let session = 0, pkg = 0, hours = 0, count = 0;
+  let session = 0, pkg = 0, hours = 0, count = 0; const gls = new Set();
   for (const l of S.lessons) if (ymOf(l.date) === ym && (l.status === 'done' || l.charge || l.hoursUsed)) {
-    session += l.charge || 0; if (l.status === 'done') { hours += l.dur / 60; count++; }
+    session += l.charge || 0;
+    if (l.status === 'done' && !(l.gl && gls.has(l.gl))) { if (l.gl) gls.add(l.gl); hours += l.dur / 60; count++; }
   }
   for (const p of S.packages) if (ymOf(p.date) === ym) pkg += num(p.price);
   const paid = S.payments.filter((p) => ymOf(p.date) === ym).reduce((a, p) => a + num(p.amount), 0);
@@ -133,16 +148,17 @@ function monthEarned(ym) {
 
 // Overlap / travel-time checks against the same day's other lessons.
 function conflictsFor(l) {
-  const out = [];
+  const out = []; const seen = new Set();
   const a0 = toMin(l.start), a1 = a0 + l.dur;
   for (const o of S.lessons) {
-    if (o.id === l.id || o.date !== l.date || o.status === 'cancel') continue;
+    if (o.id === l.id || o.date !== l.date || o.status === 'cancel' || (l.gl && o.gl === l.gl) || seen.has(o.gl)) continue;
+    if (o.gl) seen.add(o.gl);
     const b0 = toMin(o.start), b1 = b0 + o.dur;
-    if (a0 < b1 && b0 < a1) { out.push(`ชนกับคลาส ${stuName(o.studentId)} ${o.start}–${fromMin(b1)}`); continue; }
+    if (a0 < b1 && b0 < a1) { out.push(`ชนกับคลาส ${lessonTitle(o)} ${o.start}–${fromMin(b1)}`); continue; }
     if (l.mode === 'onsite' || o.mode === 'onsite') {
       const gap = a0 >= b1 ? a0 - b1 : b0 - a1;
       const need = l.mode === 'onsite' && o.mode === 'onsite' ? S.settings.travelMin : Math.round(S.settings.travelMin / 2);
-      if (gap < need && placeOf(l) !== placeOf(o)) out.push(`ห่างจากคลาส ${stuName(o.studentId)} แค่ ${gap} นาที (ควรเผื่อเดินทาง ${need} นาที)`);
+      if (gap < need && placeOf(l) !== placeOf(o)) out.push(`ห่างจากคลาส ${lessonTitle(o)} แค่ ${gap} นาที (ควรเผื่อเดินทาง ${need} นาที)`);
     }
   }
   return out;
@@ -250,17 +266,17 @@ function scheduleNotifications() {
       const pending = await LN.getPending();
       if (pending.notifications.length) await LN.cancel({ notifications: pending.notifications.map((n) => ({ id: n.id })) });
       const now = Date.now(); const list = []; let id = 1;
-      const upcoming = S.lessons.filter((l) => l.status === 'scheduled' && lessonEnd(l).getTime() + 15 * 60000 > now).sort(byStart).slice(0, 30);
+      const upcoming = collapse(S.lessons.filter((l) => l.status === 'scheduled' && lessonEnd(l).getTime() + 15 * 60000 > now).sort(byStart)).slice(0, 30);
       for (const l of upcoming) {
         const where = placeOf(l);
         const before = new Date(lessonStart(l).getTime() - S.settings.remindMin * 60000);
         if (S.settings.remindMin > 0 && before.getTime() > now) list.push({
-          id: id++, title: `อีก ${S.settings.remindMin >= 60 ? S.settings.remindMin / 60 + ' ชม.' : S.settings.remindMin + ' นาที'}: ${stuName(l.studentId)} ${l.start}`,
+          id: id++, title: `อีก ${S.settings.remindMin >= 60 ? S.settings.remindMin / 60 + ' ชม.' : S.settings.remindMin + ' นาที'}: ${lessonTitle(l)} ${l.start}`,
           body: `${l.mode === 'online' ? 'ออนไลน์' : 'ออนไซต์'}${where ? ' · ' + where : ''}`, schedule: { at: before, allowWhileIdle: true },
         });
         const after = new Date(lessonEnd(l).getTime() + 15 * 60000);
         if (after.getTime() > now) list.push({
-          id: id++, title: `บันทึกคลาส ${stuName(l.studentId)} หรือยัง?`, body: 'กด "สอนแล้ว" และจดการบ้านไว้ เพื่อให้ยอดค่าเรียนถูกต้อง',
+          id: id++, title: `บันทึกคลาส ${lessonTitle(l)} หรือยัง?`, body: 'กด "สอนแล้ว" และจดการบ้านไว้ เพื่อให้ยอดค่าเรียนถูกต้อง',
           schedule: { at: after, allowWhileIdle: true },
         });
       }
@@ -274,7 +290,7 @@ async function askNotifPermission() {
   try { const r = await LN.requestPermissions(); scheduleNotifications(); return r.display === 'granted'; } catch { return false; }
 }
 function updateBadge() {
-  const n = S.lessons.filter(needsMark).length;
+  const n = collapse(S.lessons.filter(needsMark)).length;
   const b = $('#todoBadge'); b.hidden = !n; b.textContent = n;
   try { if (navigator.setAppBadge) n ? navigator.setAppBadge(n) : navigator.clearAppBadge(); } catch { /* ignore */ }
 }
@@ -300,14 +316,14 @@ window.addEventListener('popstate', () => {
 $('#sheetWrap').addEventListener('click', (e) => { if (e.target.matches('[data-close]')) closeSheet(); });
 
 // ---------- router ----------
-const routes = { '': viewHome, schedule: viewSchedule, students: viewStudents, student: viewStudent, money: viewMoney, settings: viewSettings };
+const routes = { '': viewHome, schedule: viewSchedule, students: viewStudents, student: viewStudent, group: viewGroup, money: viewMoney, settings: viewSettings };
 let lastScroll = {};
 function render(keepScroll = false) {
   const [, name = '', arg] = location.hash.replace(/^#/, '').split('/');
   const fn = routes[name] || viewHome;
-  const tab = name === 'student' ? 'students' : (name || 'home');
+  const tab = name === 'student' || name === 'group' ? 'students' : (name || 'home');
   $$('.tabbar a').forEach((a) => a.classList.toggle('active', a.dataset.tab === tab));
-  $('#backBtn').hidden = !(name === 'student' || name === 'settings');
+  $('#backBtn').hidden = !(name === 'student' || name === 'group' || name === 'settings');
   $('#gearBtn').hidden = name === 'settings';
   $('#topAction').innerHTML = '';
   const y = window.scrollY;
@@ -322,7 +338,8 @@ const setTitle = (t) => ($('#title').textContent = t);
 const view = (html) => ($('#view').innerHTML = html);
 
 // ---------- shared row renderers ----------
-function lessonRow(l, { showDate = false } = {}) {
+function lessonRow(l, { showDate = false, single = false } = {}) {
+  if (l.gl && !single) return groupLessonRow(l, { showDate });
   const s = stuById(l.studentId) || {};
   const end = fromMin(toMin(l.start) + l.dur);
   let st = '';
@@ -332,12 +349,29 @@ function lessonRow(l, { showDate = false } = {}) {
   const where = placeOf(l);
   return `<div class="lesson ${l.status === 'cancel' ? 'cancelled' : ''}" data-lesson="${l.id}" style="--c:${s.color || COLORS[0]}">
     <div class="time">${l.start}<small>${end}</small></div><div class="bar-c"></div>
-    <div class="grow"><div class="t1">${esc(stuName(l.studentId))} <span class="tag ${l.mode}">${l.mode === 'online' ? 'ออนไลน์' : 'ออนไซต์'}</span></div>
+    <div class="grow"><div class="t1">${esc(stuName(l.studentId))}${l.gl && single ? ` <span class="tag grp">👥 ${esc(grpById(l.groupId)?.name || 'กลุ่ม')}</span>` : ''} <span class="tag ${l.mode}">${l.mode === 'online' ? 'ออนไลน์' : 'ออนไซต์'}</span></div>
       <div class="t2">${[showDate && thDay(l.date), s.subject, where && !isLink(where) && where, l.topic].filter(Boolean).map(esc).join(' · ') || '&nbsp;'}</div></div>
+    ${st}</div>`;
+}
+function groupLessonRow(l, { showDate = false } = {}) {
+  const g = grpById(l.groupId) || {}; const sib = siblings(l);
+  const end = fromMin(toMin(l.start) + l.dur);
+  const done = sib.filter((x) => x.status === 'done').length;
+  let st = '';
+  if (sib.every((x) => x.status === 'cancel')) st = '<span class="status cancel">ยกเลิก</span>';
+  else if (done) st = `<span class="status done">✓ มา ${done}/${sib.length}</span>`;
+  else if (groupNeedsMark(l)) st = '<span class="status todo">รอบันทึก</span>';
+  const where = placeOf(l);
+  const allCancel = sib.every((x) => x.status === 'cancel');
+  return `<div class="lesson ${allCancel ? 'cancelled' : ''}" data-gl="${l.gl}" style="--c:${g.color || COLORS[0]}">
+    <div class="time">${l.start}<small>${end}</small></div><div class="bar-c"></div>
+    <div class="grow"><div class="t1">👥 ${esc(g.name || 'คลาสกลุ่ม')} <span class="tag ${l.mode}">${l.mode === 'online' ? 'ออนไลน์' : 'ออนไซต์'}</span></div>
+      <div class="t2">${[showDate && thDay(l.date), `${sib.length} คน`, g.subject, where && !isLink(where) && where, l.topic].filter(Boolean).map(esc).join(' · ')}</div></div>
     ${st}</div>`;
 }
 function bindLessons(root = document) {
   $$('[data-lesson]', root).forEach((el) => (el.onclick = () => lessonActionSheet(S.lessons.find((l) => l.id === el.dataset.lesson))));
+  $$('[data-gl]', root).forEach((el) => (el.onclick = () => groupActionSheet(el.dataset.gl)));
 }
 function studentRow(s) {
   const bal = balanceOf(s.id);
@@ -371,11 +405,11 @@ function viewHome() {
   setTitle('วันนี้');
   const today = todayISO();
   const now = new Date();
-  const todays = S.lessons.filter((l) => l.date === today).sort(byStart);
-  const todo = S.lessons.filter((l) => needsMark(l) && l.date !== today).sort(byStart);
-  const upcoming = S.lessons.filter((l) => l.status === 'scheduled' && l.date > today && l.date <= addDays(today, 7)).sort(byStart);
+  const todays = collapse(S.lessons.filter((l) => l.date === today).sort(byStart));
+  const todo = collapse(S.lessons.filter((l) => needsMark(l) && l.date !== today).sort(byStart));
+  const upcoming = collapse(S.lessons.filter((l) => l.status === 'scheduled' && l.date > today && l.date <= addDays(today, 7)).sort(byStart));
   const ws = weekStart(today);
-  const weekHours = S.lessons.filter((l) => l.date >= ws && l.date <= addDays(ws, 6) && l.status !== 'cancel').reduce((a, l) => a + l.dur / 60, 0);
+  const weekHours = collapse(S.lessons.filter((l) => l.date >= ws && l.date <= addDays(ws, 6) && l.status !== 'cancel')).reduce((a, l) => a + l.dur / 60, 0);
   const owing = activeStudents().map((s) => ({ s, b: balanceOf(s.id) })).filter((x) => x.b > 0.005).sort((a, b) => b.b - a.b);
   const totalOwing = S.students.reduce((a, s) => a + Math.max(0, balanceOf(s.id)), 0);
   const lowPkg = activeStudents().filter((s) => s.billing === 'package').map((s) => ({ s, h: hoursLeft(s.id).left })).filter((x) => x.h <= 2);
@@ -419,7 +453,8 @@ function viewSchedule() {
   const today = todayISO();
   const ws = schedWeek || weekStart(today);
   const days = [...Array(7)].map((_, i) => addDays(ws, i));
-  const inWeek = S.lessons.filter((l) => l.date >= ws && l.date <= days[6]).sort(byStart);
+  const inWeekAll = S.lessons.filter((l) => l.date >= ws && l.date <= days[6]).sort(byStart);
+  const inWeek = collapse(inWeekAll);
   const active = inWeek.filter((l) => l.status !== 'cancel');
   const hours = active.reduce((a, l) => a + l.dur / 60, 0);
   const d0 = parseISO(ws), d6 = parseISO(days[6]);
@@ -438,14 +473,17 @@ function viewSchedule() {
   $$('[data-day]').forEach((b) => (b.onclick = () => { const el = $('#d-' + b.dataset.day); window.scrollTo({ top: el.offsetTop - 70, behavior: 'smooth' }); }));
   $$('[data-add]').forEach((b) => (b.onclick = () => lessonSheet(null, { date: b.dataset.add })));
   $('#copyW').onclick = async () => {
-    const src = inWeek.filter((l) => l.status !== 'cancel');
+    // Copy every member's lesson (a group class keeps its members together under a new key).
+    const src = inWeekAll.filter((l) => !(l.gl ? siblings(l).every((x) => x.status === 'cancel') : l.status === 'cancel'));
     if (!src.length) return toast('สัปดาห์นี้ยังไม่มีคลาส');
     const next = S.lessons.filter((l) => l.date > days[6] && l.date <= addDays(days[6], 7));
+    const glMap = {};
     const copies = src.filter((l) => !next.some((n) => n.studentId === l.studentId && n.date === addDays(l.date, 7) && n.start === l.start))
-      .map((l) => ({ id: uid(), studentId: l.studentId, date: addDays(l.date, 7), start: l.start, dur: l.dur, mode: l.mode, place: l.place || '', plan: '', status: 'scheduled', seriesId: l.seriesId || null }));
+      .map((l) => ({ id: uid(), studentId: l.studentId, date: addDays(l.date, 7), start: l.start, dur: l.dur, mode: l.mode, place: l.place || '', plan: '', status: 'scheduled', seriesId: l.seriesId || null,
+        ...(l.gl ? { gl: (glMap[l.gl] = glMap[l.gl] || uid()), groupId: l.groupId, rate: l.rate } : {}) }));
     if (!copies.length) return toast('สัปดาห์หน้ามีคลาสเหล่านี้อยู่แล้ว');
-    if (!confirm(`คัดลอก ${copies.length} คลาสไปสัปดาห์หน้า?`)) return;
-    S.lessons.push(...copies); await save(); schedWeek = addDays(ws, 7); render(); toast(`เพิ่ม ${copies.length} คลาสแล้ว`);
+    if (!confirm(`คัดลอก ${collapse(copies).length} คลาสไปสัปดาห์หน้า?`)) return;
+    S.lessons.push(...copies); await save(); schedWeek = addDays(ws, 7); render(); toast(`เพิ่ม ${collapse(copies).length} คลาสแล้ว`);
   };
   bindLessons();
   if (ws === weekStart(today) && !schedWeek) setTimeout(() => { const el = $('#d-' + today); if (el && el.offsetTop > 300) window.scrollTo(0, el.offsetTop - 70); }, 0);
@@ -455,16 +493,22 @@ let showArchived = false;
 function viewStudents() {
   setTitle('นักเรียน');
   $('#topAction').innerHTML = '<button class="link-btn" id="addS">＋ เพิ่ม</button>';
-  $('#addS').onclick = () => studentSheet();
+  $('#addS').onclick = () => addChooserSheet();
   const act = activeStudents();
   const arch = S.students.filter((s) => s.archived);
+  const groups = activeGroups();
   view(`
+    <div class="section-title">กลุ่มเรียน <button class="link-btn" id="addG">＋ สร้างกลุ่ม</button></div>
+    <div class="list">${groups.length ? groups.map(groupRow).join('') : '<div class="empty">สอนเป็นกลุ่ม? สร้างกลุ่มแล้วลงคลาส/เช็คชื่อทั้งกลุ่มได้ในครั้งเดียว</div>'}</div>
+    <div class="section-title">นักเรียน (${act.length}) <button class="link-btn" id="addMany">＋ เพิ่มหลายคน</button></div>
     ${S.students.length > 6 ? '<input class="input" id="q" placeholder="🔍 ค้นหาชื่อ / วิชา" style="margin-bottom:10px">' : ''}
     <div class="list" id="slist">${act.length ? act.map(studentRow).join('') : '<div class="empty">ยังไม่มีนักเรียน<br><br><button class="btn" id="addS2">＋ เพิ่มนักเรียน</button></div>'}</div>
     ${arch.length ? `<div class="section-title">หยุดเรียน (${arch.length}) <button class="link-btn" id="togA">${showArchived ? 'ซ่อน' : 'แสดง'}</button></div>
       ${showArchived ? `<div class="list">${arch.map(studentRow).join('')}</div>` : ''}` : ''}
   `);
   const a2 = $('#addS2'); if (a2) a2.onclick = () => studentSheet();
+  $('#addG').onclick = () => groupSheet();
+  $('#addMany').onclick = () => bulkStudentSheet();
   const tg = $('#togA'); if (tg) tg.onclick = () => { showArchived = !showArchived; refresh(); };
   const q = $('#q');
   if (q) q.oninput = () => {
@@ -494,12 +538,12 @@ async function viewStudent(id) {
 
   let body = '';
   if (tab === 'lessons') {
-    body = `${pendingMark.length ? `<div class="section-title"><span class="warn">รอบันทึก</span></div><div class="list">${pendingMark.map((l) => lessonRow(l, { showDate: true })).join('')}</div>` : ''}
+    body = `${pendingMark.length ? `<div class="section-title"><span class="warn">รอบันทึก</span></div><div class="list">${pendingMark.map((l) => lessonRow(l, { showDate: true, single: true })).join('')}</div>` : ''}
       <div class="section-title">คลาสถัดไป <button class="link-btn" id="addL2">＋ ลงคลาส</button></div>
-      <div class="list">${upcoming.length ? upcoming.map((l) => lessonRow(l, { showDate: true })).join('') : '<div class="empty">ยังไม่มีคลาสล่วงหน้า</div>'}</div>
+      <div class="list">${upcoming.length ? upcoming.map((l) => lessonRow(l, { showDate: true, single: true })).join('') : '<div class="empty">ยังไม่มีคลาสล่วงหน้า</div>'}</div>
       <div class="section-title">บันทึกการเรียน & การบ้าน <span class="small">${history.length} ครั้ง</span></div>
       <div class="list">${history.length ? history.slice(0, 40).map((l) => `<div class="row" data-lesson="${l.id}" style="display:block">
-        <div class="kv" style="font-size:14px"><b>${thDay(l.date)} · ${l.start} <span class="tag ${l.mode}">${l.mode === 'online' ? 'ออนไลน์' : 'ออนไซต์'}</span></b>
+        <div class="kv" style="font-size:14px"><b>${thDay(l.date)} · ${l.start}${l.gl ? ` <span class="tag grp">👥 ${esc(grpById(l.groupId)?.name || 'กลุ่ม')}</span>` : ''} <span class="tag ${l.mode}">${l.mode === 'online' ? 'ออนไลน์' : 'ออนไซต์'}</span></b>
           <span class="${l.status === 'done' ? 'in' : 'muted'}">${l.status === 'done' ? hrs(l.dur / 60) : 'ยกเลิก' + (l.chargePct ? ` (${l.chargePct}%)` : '')}</span></div>
         ${l.topic ? `<div class="hw">📖 ${esc(l.topic)}</div>` : ''}
         ${l.homework ? `<div class="hw"><b>การบ้าน:</b> ${esc(l.homework)} ${l.hwDone ? '<span class="pill">ส่งแล้ว</span>' : ''}</div>` : ''}
@@ -533,7 +577,7 @@ async function viewStudent(id) {
   view(`
     <div class="card">
       <div class="prof" style="--c:${s.color}"><div class="avatar lg">${esc(initial(s))}</div>
-        <div class="grow"><h2>${esc(stuFull(s))}</h2><div class="small muted">${esc([s.subject, s.level].filter(Boolean).join(' · '))}${s.parent ? `<br>ผู้ปกครอง: ${esc(s.parent)}` : ''}</div></div></div>
+        <div class="grow"><h2>${esc(stuFull(s))}</h2><div class="small muted">${esc([s.subject, s.level].filter(Boolean).join(' · '))}${s.parent ? `<br>ผู้ปกครอง: ${esc(s.parent)}` : ''}${S.groups.filter((g) => (g.members || []).includes(s.id)).map((g) => ` <a class="tag grp" href="#/group/${g.id}">👥 ${esc(g.name)}</a>`).join('')}</div></div></div>
       <div class="actions">
         ${phone ? `<a href="tel:${esc(phone)}"><span class="ic">📞</span>โทร</a>` : '<button disabled style="opacity:.4"><span class="ic">📞</span>โทร</button>'}
         ${s.link ? `<button id="openLink"><span class="ic">💻</span>ลิงก์เรียน</button>` : s.address ? `<button id="openMap"><span class="ic">📍</span>แผนที่</button>` : '<button disabled style="opacity:.4"><span class="ic">📍</span>สถานที่</button>'}
@@ -651,7 +695,7 @@ function viewSettings() {
 
     <div class="section-title">ล้างข้อมูล</div>
     <button class="btn danger block" id="wipe">ลบข้อมูลทั้งหมดในเครื่องนี้</button>
-    <p class="small muted" style="text-align:center;margin-top:20px">TutorNote v1.0 · ${isNative ? 'Android' : 'PWA'}</p>
+    <p class="small muted" style="text-align:center;margin-top:20px">TutorNote v1.1 · ${isNative ? 'Android' : 'PWA'}</p>
   `);
   $('#saveSet').onclick = async () => {
     const pp = $('#pp').value.replace(/\D/g, '');
@@ -747,6 +791,7 @@ function studentSheet(s = null) {
       S.lessons = S.lessons.filter((l) => l.studentId !== s.id); S.packages = S.packages.filter((p) => p.studentId !== s.id);
       S.payments = S.payments.filter((p) => p.studentId !== s.id); S.docs = S.docs.filter((x) => x.studentId !== s.id);
       S.students = S.students.filter((x) => x.id !== s.id);
+      for (const g of S.groups) g.members = (g.members || []).filter((m) => m !== s.id);
       await save(); closeSheet(); setTimeout(() => (location.hash = '#/students'), 60);
     };
   });
@@ -764,16 +809,29 @@ function lessonSheet(l = null, preset = {}) {
   const isNew = !l;
   const studs = activeStudents();
   if (!studs.length) return studentSheet();
+  const groups = activeGroups();
   const first = stuById(preset.studentId) || studs[0];
   l = l ? { ...l } : { id: uid(), studentId: first.id, date: preset.date || todayISO(), start: '16:00', dur: S.settings.defaultDur, mode: first.mode || 'onsite', place: '', plan: '', status: 'scheduled' };
-  // Default start time: same as this student's most recent lesson.
-  if (isNew) { const prev = S.lessons.filter((x) => x.studentId === l.studentId).sort(byStart).at(-1); if (prev) { l.start = prev.start; l.dur = prev.dur; } }
+  let who = l.gl || preset.groupId ? 'group' : 'one';
+  let gid = l.groupId || preset.groupId || groups[0]?.id;
+  // Default start time: same as the most recent lesson of this student / group.
+  const prevOf = (key, val) => S.lessons.filter((x) => x[key] === val).sort(byStart).at(-1);
+  if (isNew) {
+    const g0 = grpById(gid);
+    if (who === 'group' && g0) { l.mode = g0.mode || 'onsite'; const p = prevOf('groupId', gid); if (p) { l.start = p.start; l.dur = p.dur; } }
+    else { const p = prevOf('studentId', l.studentId); if (p) { l.start = p.start; l.dur = p.dur; } }
+  }
   const durs = [45, 60, 90, 120];
   const stuOpts = (sel) => (studs.some((x) => x.id === sel) ? studs : [stuById(sel), ...studs].filter(Boolean))
     .map((x) => `<button type="button" class="chip ${x.id === sel ? 'on' : ''}" data-v="${x.id}"><span class="dot" style="--c:${x.color}"></span>${esc(stuName(x.id))}</button>`).join('');
+  const grpOpts = (sel) => groups.map((g) => `<button type="button" class="chip ${g.id === sel ? 'on' : ''}" data-v="${g.id}"><span class="dot" style="--c:${g.color}"></span>${esc(g.name)} · ${(g.members || []).length} คน</button>`).join('');
   openSheet(`
-    <h2>${isNew ? 'ลงคลาส' : 'แก้ไข / เลื่อนคลาส'}</h2>
-    <label class="f" style="margin-top:0">นักเรียน</label><div class="chips" data-group="stu">${stuOpts(l.studentId)}</div>
+    <h2>${isNew ? 'ลงคลาส' : (l.gl ? 'แก้ไข / เลื่อนคลาสกลุ่ม' : 'แก้ไข / เลื่อนคลาส')}</h2>
+    ${isNew ? `<div class="seg" id="who" style="margin-bottom:4px"><button type="button" class="plain ${who === 'one' ? 'on' : ''}" data-v="one">👤 รายคน</button><button type="button" class="plain ${who === 'group' ? 'on' : ''}" data-v="group">👥 กลุ่ม</button></div>` : ''}
+    <div id="oneBox" ${who === 'group' ? 'hidden' : ''}><label class="f">นักเรียน</label><div class="chips" data-group="stu">${stuOpts(l.studentId)}</div></div>
+    <div id="grpBox" ${who === 'group' ? '' : 'hidden'}><label class="f">กลุ่ม</label>
+      ${l.gl ? `<div class="chips"><span class="chip on">${esc(grpById(l.groupId)?.name || 'กลุ่ม')} · ${siblings(l).length} คน</span></div>`
+        : groups.length ? `<div class="chips" data-group="grp">${grpOpts(gid)}</div>` : '<div class="card empty" style="margin:0">ยังไม่มีกลุ่ม <button class="link-btn" id="mkG">＋ สร้างกลุ่ม</button></div>'}</div>
     <div class="two"><div><label class="f">วันที่</label><input type="date" class="input" id="ld" value="${l.date}"></div>
       <div><label class="f">เวลาเริ่ม</label><input type="time" class="input" id="lt" value="${l.start}" step="300"></div></div>
     <label class="f">ความยาว</label>
@@ -788,36 +846,44 @@ function lessonSheet(l = null, preset = {}) {
     <div id="warn"></div>
     <div class="btn-row">${!isNew ? '<button class="btn danger" id="delL">ลบ</button>' : ''}<button class="btn" id="saveL">บันทึก</button></div>
   `, (root) => {
+    const curGroup = () => grpById(l.gl ? l.groupId : chipVal(root, 'grp'));
     const updPlace = () => {
-      const st = stuById(chipVal(root, 'stu')); const mode = segVal(root, 'lmode');
+      const mode = segVal(root, 'lmode');
+      const src = who === 'group' ? curGroup() : stuById(chipVal(root, 'stu'));
       $('#placeLbl', root).textContent = mode === 'online' ? 'ลิงก์ห้องเรียน' : 'สถานที่';
-      $('#lp', root).placeholder = (mode === 'online' ? st?.link : st?.address) || (mode === 'online' ? 'ใช้ลิงก์ประจำของนักเรียน' : 'ใช้สถานที่ประจำของนักเรียน');
+      $('#lp', root).placeholder = (mode === 'online' ? src?.link : src?.address) || (mode === 'online' ? 'ใช้ลิงก์ประจำ' : 'ใช้สถานที่ประจำ');
     };
+    const setMode = (m) => { const btn = $(`#lmode [data-v="${m || 'onsite'}"]`, root); $$('#lmode button', root).forEach((x) => x.classList.toggle('on', x === btn)); };
     wireChips(root, (g, v) => {
       if (g === 'dur') $('#ldx', root).hidden = v !== 'x';
-      if (g === 'stu') {
-        const st = stuById(v); const btn = $(`#lmode [data-v="${st.mode || 'onsite'}"]`, root);
-        $$('#lmode button', root).forEach((x) => x.classList.toggle('on', x === btn));
-        const prev = S.lessons.filter((x) => x.studentId === v).sort(byStart).at(-1);
-        if (isNew && prev) $('#lt', root).value = prev.start;
-        updPlace();
-      }
+      if (g === 'stu') { setMode(stuById(v).mode); const p = prevOf('studentId', v); if (isNew && p) $('#lt', root).value = p.start; updPlace(); }
+      if (g === 'grp') { setMode(grpById(v).mode); const p = prevOf('groupId', v); if (isNew && p) $('#lt', root).value = p.start; updPlace(); }
     });
+    if (isNew) wireSeg(root, 'who', (v) => {
+      who = v; $('#oneBox', root).hidden = v === 'group'; $('#grpBox', root).hidden = v !== 'group';
+      const src = v === 'group' ? curGroup() : stuById(chipVal(root, 'stu')); if (src) setMode(src.mode); updPlace();
+    });
+    const mk = $('#mkG', root); if (mk) mk.onclick = () => swapSheet(() => groupSheet());
     wireSeg(root, 'lmode', updPlace); updPlace();
     const collect = () => {
       const dv = chipVal(root, 'dur');
       const dur = dv === 'x' ? Math.round(num($('#ldx', root).value)) : Number(dv);
-      return { ...l, studentId: chipVal(root, 'stu'), date: $('#ld', root).value || todayISO(), start: $('#lt', root).value || '16:00', dur, mode: segVal(root, 'lmode'), place: $('#lp', root).value.trim(), plan: $('#lpl', root).value.trim() };
+      return { ...l, studentId: who === 'one' ? chipVal(root, 'stu') : l.studentId, date: $('#ld', root).value || todayISO(), start: $('#lt', root).value || '16:00', dur, mode: segVal(root, 'lmode'), place: $('#lp', root).value.trim(), plan: $('#lpl', root).value.trim() };
     };
     let warned = '';
     $('#saveL', root).onclick = async () => {
       const n = collect();
       if (!n.dur || n.dur < 5) return toast('ใส่ความยาวคลาส');
+      const g = who === 'group' ? curGroup() : null;
+      if (who === 'group' && isNew) {
+        if (!g) return toast('เลือกกลุ่ม หรือสร้างกลุ่มก่อน');
+        if (!(g.members || []).filter((m) => stuById(m) && !stuById(m).archived).length) return toast('กลุ่มนี้ยังไม่มีสมาชิก');
+      }
       const rep = isNew ? Number(chipVal(root, 'rep') || 1) : 1;
-      const list = [];
       const series = rep > 1 ? uid() : (l.seriesId || null);
-      for (let i = 0; i < rep; i++) list.push({ ...n, id: i ? uid() : n.id, date: addDays(n.date, i * 7), seriesId: series });
-      const issues = list.flatMap((x) => conflictsFor(x).map((t) => (rep > 1 ? thDay(x.date) + ': ' : '') + t));
+      const occ = []; // one representative per occurrence, used for conflict checks
+      for (let i = 0; i < rep; i++) occ.push({ ...n, id: i ? uid() : n.id, date: addDays(n.date, i * 7), seriesId: series, ...(g && isNew ? { gl: uid(), groupId: g.id } : {}) });
+      const issues = occ.flatMap((x) => conflictsFor(x).map((t) => (rep > 1 ? thDay(x.date) + ': ' : '') + t));
       const key = issues.join('|');
       if (issues.length && warned !== key) {
         warned = key;
@@ -825,29 +891,40 @@ function lessonSheet(l = null, preset = {}) {
         $('#warn', root).scrollIntoView({ behavior: 'smooth', block: 'center' });
         return;
       }
-      if (isNew) S.lessons.push(...list);
+      if (isNew && g) {
+        const place = n.place || (n.mode === 'online' ? g.link : g.address) || '';
+        const members = g.members.filter((m) => stuById(m) && !stuById(m).archived);
+        for (const o of occ) for (const m of members) S.lessons.push({ ...o, id: uid(), studentId: m, place, rate: g.rate === '' || g.rate == null ? null : num(g.rate) });
+      } else if (isNew) S.lessons.push(...occ);
       else {
-        const i = S.lessons.findIndex((x) => x.id === n.id);
-        if (n.status !== 'scheduled') { const keepPct = n.chargePct ?? 100; settle(n, keepPct); }
-        S.lessons[i] = n;
+        // Editing a group class changes the time/place for every member.
+        for (const x of siblings(l)) {
+          const i = S.lessons.findIndex((y) => y.id === x.id);
+          const upd = { ...S.lessons[i], date: n.date, start: n.start, dur: n.dur, mode: n.mode, place: n.place, plan: n.plan, ...(l.gl ? {} : { studentId: n.studentId }) };
+          if (upd.status !== 'scheduled' && (upd.chargePct ?? 0) > 0) settle(upd, upd.chargePct);
+          S.lessons[i] = upd;
+        }
       }
       await save(); closeSheet(); refresh();
-      toast(rep > 1 ? `ลงคลาส ${rep} สัปดาห์แล้ว` : 'บันทึกแล้ว');
-      if (isNew && S.lessons.length === 1) askNotifPermission();
+      toast((rep > 1 ? `ลงคลาส ${rep} สัปดาห์แล้ว` : 'บันทึกแล้ว') + (g && isNew ? ` · ${g.members.filter((m) => stuById(m) && !stuById(m).archived).length} คน` : ''));
+      if (isNew && collapse(S.lessons).length === rep) askNotifPermission();
     };
     const del = $('#delL', root);
     if (del) del.onclick = () => deleteLesson(l);
   });
 }
 async function deleteLesson(l) {
+  const base = siblings(l).map((x) => x.id);
   const later = l.seriesId ? S.lessons.filter((x) => x.seriesId === l.seriesId && x.date > l.date && x.status === 'scheduled') : [];
-  if (later.length) {
-    const all = confirm(`คลาสนี้อยู่ในชุดที่ทำซ้ำ\nกด OK = ลบคลาสนี้และอีก ${later.length} คลาสถัดไป\nกด Cancel = เลือกลบเฉพาะคลาสนี้`);
-    if (all) { const ids = new Set([l.id, ...later.map((x) => x.id)]); S.lessons = S.lessons.filter((x) => !ids.has(x.id)); }
-    else { if (!confirm('ลบเฉพาะคลาสนี้?')) return; S.lessons = S.lessons.filter((x) => x.id !== l.id); }
+  const laterN = collapse(later).length;
+  const what = l.gl ? 'คลาสกลุ่มนี้' : 'คลาสนี้';
+  if (laterN) {
+    const all = confirm(`${what}อยู่ในชุดที่ทำซ้ำ\nกด OK = ลบ${what}และอีก ${laterN} คลาสถัดไป\nกด Cancel = เลือกลบเฉพาะ${what}`);
+    if (all) { const ids = new Set([...base, ...later.map((x) => x.id)]); S.lessons = S.lessons.filter((x) => !ids.has(x.id)); }
+    else { if (!confirm(`ลบเฉพาะ${what}?`)) return; const ids = new Set(base); S.lessons = S.lessons.filter((x) => !ids.has(x.id)); }
   } else {
-    if (!confirm('ลบคลาสนี้? (ถ้านักเรียนขอยกเลิก แนะนำให้กด "ยกเลิก" แทน เพื่อเก็บประวัติ)')) return;
-    S.lessons = S.lessons.filter((x) => x.id !== l.id);
+    if (!confirm(`ลบ${what}? (ถ้าขอยกเลิก แนะนำให้กด "ยกเลิก" แทน เพื่อเก็บประวัติ)`)) return;
+    const ids = new Set(base); S.lessons = S.lessons.filter((x) => !ids.has(x.id));
   }
   await save(); closeSheet(); refresh(); toast('ลบแล้ว');
 }
@@ -929,14 +1006,16 @@ function lessonActionSheet(l) {
   });
 }
 
-function cancelSheet(l) {
+function cancelSheet(l, whole = false) {
+  const list = whole && l.gl ? siblings(l).filter((x) => x.status === 'scheduled') : [l];
+  const isGroup = whole && l.gl;
   const hoursBefore = (lessonStart(l) - new Date()) / 3600000;
   const late = hoursBefore < S.settings.cancelHours;
   const def = late ? S.settings.cancelPct : 0;
   const s = stuById(l.studentId) || {};
   const opts = [...new Set([0, S.settings.cancelPct, 100])];
   openSheet(`
-    <h2>ยกเลิกคลาส ${esc(stuName(l.studentId))}</h2>
+    <h2>ยกเลิกคลาส ${esc(isGroup ? lessonTitle(l) : stuName(l.studentId))}</h2>${isGroup ? `<p class="small muted" style="margin-top:-8px">ใช้กับทั้ง ${list.length} คนในกลุ่ม</p>` : ''}
     <p class="muted" style="margin-top:-6px">${thDay(l.date)} ${l.start} · ${hoursBefore > 0 ? `อีก ${hoursBefore >= 24 ? Math.floor(hoursBefore / 24) + ' วัน' : Math.max(0, Math.round(hoursBefore)) + ' ชม.'}` : 'เลยเวลาเรียนแล้ว'}</p>
     ${late && S.settings.cancelPct ? `<div class="warnbox">ยกเลิกน้อยกว่า ${S.settings.cancelHours} ชม. ตามกติกาคิด ${S.settings.cancelPct}%</div>` : ''}
     <label class="f">ใครยกเลิก</label>
@@ -949,7 +1028,9 @@ function cancelSheet(l) {
   `, (root) => {
     const hint = () => {
       const p = Number(chipVal(root, 'pct'));
-      $('#amtHint', root).textContent = p ? (s.billing === 'package' ? `หักชั่วโมงแพ็กเกจ ${hrs(l.dur / 60 * p / 100)}` : `คิดค่าเรียน ${baht(rateOf(s, l.mode) * l.dur / 60 * p / 100)}`) : 'ไม่คิดเงินและไม่หักชั่วโมง';
+      const rate = l.rate != null && l.rate !== '' ? num(l.rate) : rateOf(s, l.mode);
+      $('#amtHint', root).textContent = !p ? 'ไม่คิดเงินและไม่หักชั่วโมง' : isGroup ? `คิด ${p}% กับทุกคน (คนที่ซื้อแพ็กเกจจะถูกหักชั่วโมงแทน)`
+        : (s.billing === 'package' ? `หักชั่วโมงแพ็กเกจ ${hrs(l.dur / 60 * p / 100)}` : `คิดค่าเรียน ${baht(rate * l.dur / 60 * p / 100)}`);
     };
     wireChips(root, (g, v) => {
       if (g === 'who' && (v === 'ครูยกเลิก' || v === 'วันหยุด')) { $$('[data-group="pct"] .chip', root).forEach((c) => c.classList.toggle('on', c.dataset.v === '0')); }
@@ -959,14 +1040,303 @@ function cancelSheet(l) {
     hint();
     $('#ok', root).onclick = async () => {
       const pct = Number(chipVal(root, 'pct'));
-      l.status = 'cancel'; l.cancelReason = chipVal(root, 'who');
-      if (pct) settle(l, pct); else { unsettle(l); l.chargePct = 0; }
+      for (const x of list) {
+        x.status = 'cancel'; x.cancelReason = chipVal(root, 'who');
+        if (pct) settle(x, pct); else { unsettle(x); x.chargePct = 0; }
+      }
       await save();
       const mk = $('#mk', root).checked;
-      if (mk) swapSheet(() => lessonSheet(null, { studentId: l.studentId, date: addDays(l.date, 1) }));
+      if (mk) swapSheet(() => lessonSheet(null, isGroup ? { groupId: l.groupId, date: addDays(l.date, 1) } : { studentId: l.studentId, date: addDays(l.date, 1) }));
       else { closeSheet(); refresh(); toast('ยกเลิกคลาสแล้ว'); }
       if (mk) setTimeout(refresh, 100);
     };
+  });
+}
+
+// ---------- groups ----------
+function groupRow(g) {
+  const members = (g.members || []).filter((m) => stuById(m));
+  const next = collapse(S.lessons.filter((l) => l.groupId === g.id && l.status === 'scheduled' && lessonEnd(l) > new Date()).sort(byStart))[0];
+  return `<a class="row" href="#/group/${g.id}" style="--c:${g.color}">
+    <div class="avatar">👥</div>
+    <div class="grow"><div class="t1">${esc(g.name)}${g.archived ? ' <span class="pill">เลิกสอน</span>' : ''}</div>
+    <div class="t2">${esc([`${members.length} คน`, g.subject, next && `ถัดไป ${thDay(next.date)} ${next.start}`].filter(Boolean).join(' · '))}</div></div><span class="muted">›</span></a>`;
+}
+function addChooserSheet() {
+  openSheet(`<h2>เพิ่ม</h2>
+    <button class="btn block" id="c1">👤 เพิ่มนักเรียน 1 คน</button>
+    <button class="btn ghost block" id="c2" style="margin-top:8px">📝 เพิ่มนักเรียนหลายคนพร้อมกัน</button>
+    <button class="btn ghost block" id="c3" style="margin-top:8px">👥 สร้างกลุ่มเรียน</button>`, (root) => {
+    $('#c1', root).onclick = () => swapSheet(() => studentSheet());
+    $('#c2', root).onclick = () => swapSheet(() => bulkStudentSheet());
+    $('#c3', root).onclick = () => swapSheet(() => groupSheet());
+  });
+}
+const parseNames = (txt) => [...new Set(String(txt || '').split(/[\n,]+/).map((x) => x.trim()).filter(Boolean))];
+function makeStudent(name, o = {}) {
+  return { id: uid(), name, nickname: '', subject: o.subject || '', level: o.level || '', parent: '', phone: '', line: '', mode: o.mode || 'onsite',
+    rateOnsite: num(o.rate), rateOnline: num(o.rate), address: o.address || '', link: o.link || '', billing: o.billing || 'session',
+    color: o.color || COLORS[S.students.length % COLORS.length], notes: '' };
+}
+function bulkStudentSheet(presetGroup = null) {
+  const groups = activeGroups();
+  openSheet(`
+    <h2>เพิ่มนักเรียนหลายคน</h2>
+    <label class="f" style="margin-top:0">ชื่อนักเรียน (บรรทัดละ 1 คน หรือคั่นด้วย ,)</label>
+    <textarea class="input" id="bn" rows="7" placeholder="น้องเอ\nน้องบี\nน้องซี"></textarea>
+    <p class="small muted" id="bc" style="margin:4px 0 0">0 คน</p>
+    <div class="two"><div><label class="f">วิชา</label><input class="input" id="bs" placeholder="คณิต"></div>
+      <div><label class="f">ระดับชั้น</label><input class="input" id="bl" placeholder="ม.2"></div></div>
+    <div class="two"><div><label class="f">ราคา/ชม./คน</label><input class="input num" id="br" inputmode="decimal" placeholder="0"></div><div>
+      <label class="f">การเก็บเงิน</label><div class="seg" id="bb"><button type="button" class="plain on" data-v="session">รายครั้ง</button><button type="button" class="plain" data-v="package">แพ็กเกจ</button></div></div></div>
+    ${groups.length ? `<label class="f">ใส่เข้ากลุ่ม (ไม่บังคับ)</label><div class="chips" data-group="g"><button type="button" class="chip ${presetGroup ? '' : 'on'}" data-v="">ไม่ใส่กลุ่ม</button>${groups.map((g) => `<button type="button" class="chip ${presetGroup === g.id ? 'on' : ''}" data-v="${g.id}"><span class="dot" style="--c:${g.color}"></span>${esc(g.name)}</button>`).join('')}</div>` : ''}
+    <p class="small muted">แก้รายละเอียดแต่ละคน (เบอร์โทร ผู้ปกครอง) ทีหลังได้ที่หน้านักเรียน</p>
+    <div class="btn-row"><button class="btn" id="saveB">เพิ่มนักเรียน</button></div>
+  `, (root) => {
+    wireChips(root); wireSeg(root, 'bb');
+    const ta = $('#bn', root);
+    ta.oninput = () => ($('#bc', root).textContent = `${parseNames(ta.value).length} คน`);
+    setTimeout(() => ta.focus(), 250);
+    $('#saveB', root).onclick = async () => {
+      const names = parseNames(ta.value);
+      if (!names.length) return toast('ใส่ชื่ออย่างน้อย 1 คน');
+      const g = grpById(chipVal(root, 'g'));
+      const o = { subject: $('#bs', root).value.trim(), level: $('#bl', root).value.trim(), rate: $('#br', root).value, billing: segVal(root, 'bb') };
+      if (g) Object.assign(o, { mode: g.mode, address: g.address, link: g.link, subject: o.subject || g.subject, rate: o.rate || g.rate });
+      const made = names.map((n) => makeStudent(n, o));
+      S.students.push(...made);
+      if (g) { g.members = [...(g.members || []), ...made.map((m) => m.id)]; syncFutureGroupLessons(g, made.map((m) => m.id), []); }
+      await save(); closeSheet(); refresh(); toast(`เพิ่ม ${made.length} คนแล้ว${g ? ' เข้ากลุ่ม ' + g.name : ''}`);
+    };
+  });
+}
+// Keep already-scheduled future group classes in step with the member list.
+function syncFutureGroupLessons(g, added, removed) {
+  const now = new Date();
+  const future = S.lessons.filter((l) => l.groupId === g.id && l.status === 'scheduled' && lessonStart(l) > now);
+  if (removed.length) { const rm = new Set(removed); S.lessons = S.lessons.filter((l) => !(future.includes(l) && rm.has(l.studentId))); }
+  for (const rep of collapse(future)) for (const sid of added) {
+    if (S.lessons.some((x) => x.gl === rep.gl && x.studentId === sid)) continue;
+    S.lessons.push({ ...rep, id: uid(), studentId: sid, topic: '', homework: '', note: '' });
+  }
+}
+function groupSheet(g = null) {
+  const isNew = !g;
+  g = g ? { ...g, members: [...(g.members || [])] } : { id: uid(), name: '', subject: '', rate: '', mode: 'onsite', address: '', link: '', color: COLORS[(S.groups.length + 3) % COLORS.length], members: [] };
+  const studs = S.students.filter((x) => !x.archived || g.members.includes(x.id)).sort((a, b) => stuName(a.id).localeCompare(stuName(b.id), 'th'));
+  openSheet(`
+    <h2>${isNew ? 'สร้างกลุ่มเรียน' : 'แก้ไขกลุ่ม'}</h2>
+    <label class="f" style="margin-top:0">ชื่อกลุ่ม</label><input class="input" id="gn" value="${esc(g.name)}" placeholder="เช่น คณิต ม.3 เสาร์เช้า">
+    <div class="two"><div><label class="f">วิชา</label><input class="input" id="gs" value="${esc(g.subject)}" placeholder="คณิต"></div>
+      <div><label class="f">ราคา/ชม./คน</label><input class="input num" id="gr" inputmode="decimal" value="${g.rate ?? ''}" placeholder="ตามราคานักเรียน"></div></div>
+    <label class="f">สมาชิก <span id="gc">(${g.members.length} คน)</span></label>
+    ${studs.length ? `<div class="chips" id="gm">${studs.map((x) => `<button type="button" class="chip ${g.members.includes(x.id) ? 'on' : ''}" data-v="${x.id}">${esc(stuName(x.id))}</button>`).join('')}</div>
+      <div style="margin-top:6px"><button type="button" class="link-btn small" id="gAll" style="padding:4px 0">เลือกทั้งหมด</button></div>` : ''}
+    <label class="f">เพิ่มนักเรียนใหม่เข้ากลุ่ม (บรรทัดละ 1 ชื่อ)</label>
+    <textarea class="input" id="gnew" rows="4" placeholder="น้องเอ\nน้องบี\nน้องซี"></textarea>
+    <label class="f">รูปแบบ</label>
+    <div class="seg" id="gmode"><button type="button" class="plain ${g.mode !== 'online' ? 'on' : ''}" data-v="onsite">📍 ออนไซต์</button><button type="button" class="plain ${g.mode === 'online' ? 'on' : ''}" data-v="online">💻 ออนไลน์</button></div>
+    <label class="f">สถานที่</label><input class="input" id="ga" value="${esc(g.address)}" placeholder="เช่น ห้องสมุด / บ้านครู">
+    <label class="f">ลิงก์ห้องเรียนออนไลน์</label><input class="input" id="gk" inputmode="url" value="${esc(g.link)}" placeholder="https://meet.google.com/...">
+    <label class="f">สี</label><div class="swatches">${COLORS.map((c) => `<button type="button" class="swatch ${c === g.color ? 'on' : ''}" data-c="${c}" style="background:${c}"></button>`).join('')}</div>
+    ${!isNew ? `<label class="check"><input type="checkbox" id="garch" ${g.archived ? 'checked' : ''}> เลิกสอนกลุ่มนี้แล้ว (ซ่อน ข้อมูลยังอยู่)</label>` : ''}
+    <div class="btn-row">${!isNew ? '<button class="btn danger" id="delG">ลบกลุ่ม</button>' : ''}<button class="btn" id="saveG">บันทึก</button></div>
+  `, (root) => {
+    let color = g.color;
+    const gm = $('#gm', root);
+    const count = () => ($('#gc', root).textContent = `(${$$('#gm .chip.on', root).length + parseNames($('#gnew', root).value).length} คน)`);
+    if (gm) gm.onclick = (e) => { const c = e.target.closest('.chip'); if (!c) return; c.classList.toggle('on'); count(); };
+    const ga = $('#gAll', root);
+    if (ga) ga.onclick = () => { const all = $$('#gm .chip', root); const on = all.every((c) => c.classList.contains('on')); all.forEach((c) => c.classList.toggle('on', !on)); ga.textContent = on ? 'เลือกทั้งหมด' : 'ไม่เลือกทั้งหมด'; count(); };
+    $('#gnew', root).oninput = count;
+    wireSeg(root, 'gmode');
+    $('.swatches', root).onclick = (e) => { const w = e.target.closest('.swatch'); if (!w) return; color = w.dataset.c; $$('.swatch', root).forEach((x) => x.classList.toggle('on', x === w)); };
+    if (isNew) setTimeout(() => $('#gn', root).focus(), 250);
+    $('#saveG', root).onclick = async () => {
+      const name = $('#gn', root).value.trim(); if (!name) return toast('ใส่ชื่อกลุ่ม');
+      let link = $('#gk', root).value.trim(); if (link && !isLink(link) && /\./.test(link)) link = 'https://' + link;
+      const rateRaw = $('#gr', root).value.trim();
+      Object.assign(g, { name, subject: $('#gs', root).value.trim(), rate: rateRaw === '' ? '' : num(rateRaw), mode: segVal(root, 'gmode'),
+        address: $('#ga', root).value.trim(), link, color, archived: !!$('#garch', root)?.checked });
+      const before = isNew ? [] : (grpById(g.id)?.members || []);
+      const made = parseNames($('#gnew', root).value).map((n) => makeStudent(n, { subject: g.subject, rate: g.rate, mode: g.mode, address: g.address, link: g.link }));
+      S.students.push(...made);
+      g.members = [...$$('#gm .chip.on', root).map((c) => c.dataset.v), ...made.map((m) => m.id)];
+      const added = g.members.filter((m) => !before.includes(m)), removed = before.filter((m) => !g.members.includes(m));
+      if (isNew) S.groups.push(g); else S.groups[S.groups.findIndex((x) => x.id === g.id)] = g;
+      const futureN = collapse(S.lessons.filter((l) => l.groupId === g.id && l.status === 'scheduled' && lessonStart(l) > new Date())).length;
+      if (futureN && (added.length || removed.length) && confirm(`อัปเดตคลาสกลุ่มที่ลงไว้ล่วงหน้า ${futureN} คลาส ให้ตรงกับสมาชิกใหม่ด้วยไหม?`)) syncFutureGroupLessons(g, added, removed);
+      await save(); closeSheet();
+      if (isNew) { setTimeout(() => (location.hash = '#/group/' + g.id), 60); toast(`สร้างกลุ่มแล้ว (${g.members.length} คน) ลงคลาสได้เลย`); } else { refresh(); toast('บันทึกแล้ว'); }
+    };
+    const d = $('#delG', root);
+    if (d) d.onclick = async () => {
+      const ls = S.lessons.filter((l) => l.groupId === g.id);
+      if (!confirm(`ลบกลุ่ม "${g.name}"? นักเรียนยังอยู่ครบ${ls.length ? ' · คลาสที่ลงไว้ล่วงหน้าจะถูกลบ ส่วนคลาสที่บันทึกแล้วยังเก็บไว้ในประวัติแต่ละคน' : ''}`)) return;
+      S.lessons = S.lessons.filter((l) => !(l.groupId === g.id && l.status === 'scheduled'));
+      S.groups = S.groups.filter((x) => x.id !== g.id);
+      await save(); closeSheet(); setTimeout(() => (location.hash = '#/students'), 60);
+    };
+  });
+}
+function viewGroup(id) {
+  const g = grpById(id);
+  if (!g) { location.hash = '#/students'; return; }
+  setTitle(g.name);
+  $('#topAction').innerHTML = '<button class="link-btn" id="editG">แก้ไข</button>';
+  $('#editG').onclick = () => groupSheet(g);
+  const members = (g.members || []).map(stuById).filter(Boolean);
+  const all = S.lessons.filter((l) => l.groupId === id);
+  const upcoming = collapse(all.filter((l) => l.status === 'scheduled').sort(byStart)).filter((l) => !groupNeedsMark(l)).slice(0, 6);
+  const pending = collapse(all.filter(needsMark).sort(byStart));
+  const past = collapse(all.filter((l) => l.status !== 'scheduled').sort((a, b) => byStart(b, a)));
+  const ym = ymOf(todayISO());
+  const monthN = collapse(all.filter((l) => ymOf(l.date) === ym && l.status === 'done')).length;
+  const owing = members.reduce((a, m) => a + Math.max(0, balanceOf(m.id)), 0);
+  view(`
+    <div class="card">
+      <div class="prof" style="--c:${g.color}"><div class="avatar lg">👥</div>
+        <div class="grow"><h2>${esc(g.name)}</h2><div class="small muted">${esc([`${members.length} คน`, g.subject, g.rate !== '' && g.rate != null ? `${baht(g.rate)}/ชม./คน` : 'ราคาตามนักเรียนแต่ละคน'].filter(Boolean).join(' · '))}</div></div></div>
+      <div class="actions">
+        <button id="gL"><span class="ic">🗓️</span>ลงคลาส</button>
+        ${g.link ? '<button id="gLink"><span class="ic">💻</span>ลิงก์เรียน</button>' : g.address ? '<button id="gMap"><span class="ic">📍</span>แผนที่</button>' : '<button disabled style="opacity:.4"><span class="ic">📍</span>สถานที่</button>'}
+        <button id="gAdd"><span class="ic">➕</span>เพิ่มคน</button>
+        <button id="gOwe"><span class="ic">📋</span>สรุปยอด</button>
+      </div>
+    </div>
+    <div class="stats">
+      <div class="stat"><div class="v">${members.length}</div><div class="l">สมาชิก</div></div>
+      <div class="stat"><div class="v">${monthN}</div><div class="l">คลาสเดือนนี้</div></div>
+      <div class="stat"><div class="v ${owing > 0.005 ? 'danger' : 'in'}">${baht(owing)}</div><div class="l">ค้างจ่ายรวม</div></div>
+    </div>
+    ${pending.length ? `<div class="section-title"><span class="warn">รอเช็คชื่อ</span></div><div class="list">${pending.map((l) => lessonRow(l, { showDate: true })).join('')}</div>` : ''}
+    <div class="section-title">คลาสถัดไป <button class="link-btn" id="gL2">＋ ลงคลาส</button></div>
+    <div class="list">${upcoming.length ? upcoming.map((l) => lessonRow(l, { showDate: true })).join('') : '<div class="empty">ยังไม่มีคลาสล่วงหน้า</div>'}</div>
+    <div class="section-title">สมาชิก (${members.length})</div>
+    <div class="list">${members.length ? members.map(studentRow).join('') : '<div class="empty">ยังไม่มีสมาชิก กด "เพิ่มคน"</div>'}</div>
+    ${past.length ? `<div class="section-title">ประวัติการสอน</div><div class="list">${past.slice(0, 30).map((l) => {
+      const sib = siblings(l); const came = sib.filter((x) => x.status === 'done').length;
+      return `<div class="row" data-gl="${l.gl}" style="display:block"><div class="kv" style="font-size:14px"><b>${thDay(l.date)} · ${l.start}</b>
+        <span class="${came ? 'in' : 'muted'}">${came ? `มา ${came}/${sib.length}` : 'ยกเลิก'}</span></div>
+        ${l.topic ? `<div class="hw">📖 ${esc(l.topic)}</div>` : ''}${l.homework ? `<div class="hw"><b>การบ้าน:</b> ${esc(l.homework)}</div>` : ''}</div>`;
+    }).join('')}</div>` : ''}
+  `);
+  $('#gL').onclick = $('#gL2').onclick = () => lessonSheet(null, { groupId: id });
+  const gl = $('#gLink'); if (gl) gl.onclick = () => openExternal(g.link);
+  const gmp = $('#gMap'); if (gmp) gmp.onclick = () => openExternal(mapUrl(g.address));
+  $('#gAdd').onclick = () => bulkStudentSheet(id);
+  $('#gOwe').onclick = () => {
+    const ymL = monthLabel(ym);
+    const lines = [`📋 สรุปค่าเรียน ${g.name} (ณ ${thDate(todayISO())})`];
+    for (const m of members) {
+      const b = balanceOf(m.id);
+      lines.push(`• ${stuName(m.id)}: ${b > 0.005 ? 'ค้าง ' + baht(b) : m.billing === 'package' ? `เหลือ ${hrs(hoursLeft(m.id).left)}` : 'ชำระครบ ✓'}`);
+    }
+    if (S.settings.promptpay) lines.push(`พร้อมเพย์: ${S.settings.promptpay}`);
+    lines.push('ขอบคุณค่ะ 🙏');
+    openSheet(`<h2>สรุปยอดทั้งกลุ่ม</h2><p class="small muted" style="margin-top:-6px">${esc(ymL)} · ใบสรุปพร้อม QR รายคน ดูได้ที่หน้านักเรียนแต่ละคน</p>
+      <div class="card note-box">${esc(lines.join('\n'))}</div>
+      <div class="btn-row"><button class="btn" id="shG">📤 ส่งข้อความ</button><button class="btn ghost" id="cpG">📋 คัดลอก</button></div>`, (root) => {
+      $('#shG', root).onclick = () => shareText(lines.join('\n'));
+      $('#cpG', root).onclick = () => copyText(lines.join('\n'));
+    });
+  };
+  bindLessons();
+}
+
+// Attendance for a group class: tick who came, then everyone is recorded at once.
+function groupActionSheet(glKey) {
+  const sib = S.lessons.filter((x) => x.gl === glKey).sort((a, b) => stuName(a.studentId).localeCompare(stuName(b.studentId), 'th'));
+  if (!sib.length) return;
+  const l = sib[0], g = grpById(l.groupId) || { name: 'คลาสกลุ่ม' };
+  const where = placeOf(l);
+  const end = fromMin(toMin(l.start) + l.dur);
+  const todo = sib.filter((x) => x.status === 'scheduled');
+  const go = () => openExternal(l.mode === 'online' || isLink(where) ? (isLink(where) ? where : 'https://' + where) : mapUrl(where));
+  const head = `<div class="prof" style="--c:${g.color}"><div class="avatar">👥</div><div class="grow">
+      <h2 style="margin:0">${esc(g.name)} <span class="tag ${l.mode}">${l.mode === 'online' ? 'ออนไลน์' : 'ออนไซต์'}</span></h2>
+      <div class="small muted">${TH_DAYS_FULL[parseISO(l.date).getDay()]} ${thDate(l.date)} · ${l.start}–${end} · ${sib.length} คน</div></div></div>
+    ${where ? `<div class="btn-row"><button class="btn ghost" id="go">${l.mode === 'online' || isLink(where) ? '💻 เปิดลิงก์เรียน' : '📍 นำทาง'}</button></div>` : ''}
+    ${l.plan ? `<p class="small" style="margin-bottom:0">📋 แผน: ${esc(l.plan)}</p>` : ''}`;
+  const stLabel = (x) => x.status === 'done' ? `<span class="status done">✓ มา</span>` : x.status === 'cancel' ? `<span class="status cancel">${esc(x.cancelReason || 'ยกเลิก')}${x.chargePct ? ` · ${x.chargePct}%` : ''}</span>` : '';
+
+  if (todo.length) {
+    const prev = S.lessons.filter((x) => x.groupId === l.groupId && x.homework && x.gl !== glKey && byStart(x, l) < 0).sort(byStart).at(-1);
+    const opts = [...new Set([0, S.settings.cancelPct, 100])];
+    openSheet(`${head}
+      ${prev ? `<div class="card" style="margin:12px 0 0;padding:10px 12px"><div class="small muted">การบ้านครั้งก่อน (${thDay(prev.date)})</div><div>${esc(prev.homework)}</div></div>` : ''}
+      <label class="f">เช็คชื่อ <span class="muted" id="cnt"></span> <button type="button" class="link-btn small" id="allBtn" style="padding:0 6px">ไม่เลือกทั้งหมด</button></label>
+      <div class="list" style="margin:0">${sib.map((x) => x.status === 'scheduled'
+        ? `<label class="row" style="cursor:pointer"><input type="checkbox" class="att" data-id="${x.id}" checked style="width:22px;height:22px;accent-color:var(--brand)"><div class="grow"><div class="t1">${esc(stuName(x.studentId))}</div></div></label>`
+        : `<div class="row" data-lesson="${x.id}"><span style="width:22px;text-align:center">·</span><div class="grow"><div class="t1">${esc(stuName(x.studentId))}</div></div>${stLabel(x)}</div>`).join('')}</div>
+      <label class="f">คนที่ขาด คิดค่าเรียน</label>
+      <div class="chips" data-group="pct">${opts.map((p) => `<button type="button" class="chip ${p === 0 ? 'on' : ''}" data-v="${p}">${p === 0 ? 'ไม่คิด' : p + '%'}</button>`).join('')}</div>
+      <label class="f">สอนเรื่องอะไร</label><input class="input" id="tp" value="${esc(l.topic || l.plan || '')}" placeholder="เช่น บทที่ 4 เศษส่วน">
+      <label class="f">การบ้าน (ทั้งกลุ่ม)</label><input class="input" id="hw" value="${esc(l.homework || '')}" placeholder="เช่น แบบฝึกหัดหน้า 30">
+      <label class="f">บันทึก</label><input class="input" id="nt" value="${esc(l.note || '')}">
+      <div class="two"><div><label class="f">สอนจริง (นาที)</label><input class="input" id="ad" inputmode="numeric" value="${l.dur}"></div><div></div></div>
+      <button class="btn block" id="done" style="margin-top:14px">✓ บันทึกการเข้าเรียน</button>
+      <div class="btn-row"><button class="btn ghost" id="cancel">ยกเลิกทั้งคลาส</button><button class="btn ghost" id="edit">แก้ไข / เลื่อน</button></div>
+    `, (root) => {
+      const g0 = $('#go', root); if (g0) g0.onclick = go;
+      wireChips(root);
+      const upd = () => { const c = $$('.att', root); const n = c.filter((x) => x.checked).length; $('#cnt', root).textContent = `(มา ${n}/${c.length})`; $('#allBtn', root).textContent = n === c.length ? 'ไม่เลือกทั้งหมด' : 'เลือกทั้งหมด'; };
+      $$('.att', root).forEach((c) => (c.onchange = upd)); upd();
+      $('#allBtn', root).onclick = () => { const c = $$('.att', root); const all = c.every((x) => x.checked); c.forEach((x) => (x.checked = !all)); upd(); };
+      $$('[data-lesson]', root).forEach((el) => (el.onclick = () => swapSheet(() => lessonActionSheet(S.lessons.find((x) => x.id === el.dataset.lesson)))));
+      $('#done', root).onclick = async () => {
+        const dur = Math.round(num($('#ad', root).value)) || l.dur;
+        const pct = Number(chipVal(root, 'pct'));
+        const shared = { topic: $('#tp', root).value.trim(), homework: $('#hw', root).value.trim(), note: $('#nt', root).value.trim() };
+        let came = 0;
+        for (const c of $$('.att', root)) {
+          const x = S.lessons.find((y) => y.id === c.dataset.id); if (!x) continue;
+          Object.assign(x, shared, { dur });
+          if (c.checked) { x.status = 'done'; x.doneAt = Date.now(); settle(x, 100); came++; }
+          else { x.status = 'cancel'; x.cancelReason = 'ขาดเรียน'; if (pct) settle(x, pct); else { unsettle(x); x.chargePct = 0; } }
+        }
+        for (const x of sib) Object.assign(x, { topic: shared.topic, homework: shared.homework });
+        await save(); closeSheet(); refresh(); toast(`บันทึกแล้ว · มา ${came}/${todo.length} คน`);
+      };
+      $('#cancel', root).onclick = () => swapSheet(() => cancelSheet(l, true));
+      $('#edit', root).onclick = () => swapSheet(() => lessonSheet(l));
+    });
+    return;
+  }
+  const came = sib.filter((x) => x.status === 'done').length;
+  openSheet(`${head}
+    <label class="f">การเข้าเรียน (มา ${came}/${sib.length}) <span class="small">แตะชื่อเพื่อแก้รายคน</span></label>
+    <div class="list" style="margin:0">${sib.map((x) => `<div class="row" data-lesson="${x.id}"><div class="grow"><div class="t1">${esc(stuName(x.studentId))}</div>
+      <div class="t2">${x.bill === 'package' ? `หัก ${hrs(x.hoursUsed)}` : x.charge ? baht(x.charge) : 'ไม่คิดเงิน'}</div></div>${stLabel(x)}</div>`).join('')}</div>
+    <label class="f">สอนเรื่องอะไร</label><input class="input" id="tp" value="${esc(l.topic || '')}">
+    <label class="f">การบ้าน (ทั้งกลุ่ม)</label><input class="input" id="hw" value="${esc(l.homework || '')}">
+    <button class="btn block" id="saveRec" style="margin-top:14px">บันทึก</button>
+    <button class="btn ghost block" id="shareRec" style="margin-top:8px">📤 ส่งสรุปคลาสเข้ากลุ่ม LINE</button>
+    <div class="btn-row"><button class="btn ghost" id="undo">↩︎ กลับเป็น "ยังไม่สอน"</button><button class="btn ghost" id="edit">แก้ไขเวลา</button></div>
+  `, (root) => {
+    const g0 = $('#go', root); if (g0) g0.onclick = go;
+    $$('[data-lesson]', root).forEach((el) => (el.onclick = () => swapSheet(() => lessonActionSheet(S.lessons.find((x) => x.id === el.dataset.lesson)))));
+    $('#saveRec', root).onclick = async () => {
+      const topic = $('#tp', root).value.trim(), homework = $('#hw', root).value.trim();
+      for (const x of sib) Object.assign(x, { topic, homework });
+      await save(); closeSheet(); refresh(); toast('บันทึกแล้ว');
+    };
+    $('#shareRec', root).onclick = () => {
+      const tp = $('#tp', root).value.trim(), hw = $('#hw', root).value.trim();
+      const L = [`สรุปการเรียน ${g.name} วัน${TH_DAYS_FULL[parseISO(l.date).getDay()]}ที่ ${thDate(l.date)}`];
+      if (tp) L.push(`📖 เรียน: ${tp}`); if (hw) L.push(`✏️ การบ้าน: ${hw}`);
+      const absent = sib.filter((x) => x.status !== 'done').map((x) => stuName(x.studentId));
+      L.push(`👥 มาเรียน ${came}/${sib.length} คน${absent.length ? ` (ขาด: ${absent.join(', ')})` : ''}`);
+      const next = collapse(S.lessons.filter((x) => x.groupId === l.groupId && x.status === 'scheduled' && byStart(x, l) > 0).sort(byStart))[0];
+      if (next) L.push(`📅 คลาสถัดไป: ${TH_DAYS_FULL[parseISO(next.date).getDay()]} ${thDate(next.date)} ${next.start} น.`);
+      if (S.settings.teacher) L.push(`— ครู${S.settings.teacher}`);
+      shareText(L.join('\n'));
+    };
+    $('#undo', root).onclick = async () => {
+      for (const x of sib) { x.status = 'scheduled'; unsettle(x); delete x.cancelReason; }
+      await save(); closeSheet(); refresh(); toast('กลับเป็นยังไม่สอนแล้ว');
+    };
+    $('#edit', root).onclick = () => swapSheet(() => lessonSheet(l));
   });
 }
 

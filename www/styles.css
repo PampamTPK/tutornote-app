@@ -232,3 +232,6 @@ label.f { display: block; font-size: 13px; color: var(--muted); margin: 12px 0 5
 .hero .stat .l { color: inherit; opacity: .85; }
 .chip.on .dot { box-shadow: 0 0 0 2px #fff; }
 .chart div { font-size: 9px; white-space: nowrap; }
+
+.tag.grp { background: rgba(124, 58, 237, .13); color: #7c3aed; }
+@media (prefers-color-scheme: dark) { .tag.grp { color: #c4b5fd; } }
